@@ -50,8 +50,9 @@ const Model* FindModel(USHORT pid) {
 }
 
 // Mice confirmed to send the 7-byte BB B0 status report.
-bool IsLegacyVT3Pro(USHORT pid) {
-    return pid == 0x1215 || pid == 0x4415 ||  // VT3 Pro
+bool UsesLegacyBatteryReport(USHORT pid) {
+    return pid == 0x1200 ||                   // receiver: BB B0 51 46 05 01 44
+           pid == 0x1215 || pid == 0x4415 ||  // VT3 Pro
            pid == 0x1233 || pid == 0x4433;    // VT1 Pro Max (issue #136 captures)
 }
 
@@ -103,7 +104,7 @@ void PollRapoo(PollContext& ctx) {
         for (const HidColl* c : ctx.Find(vid, pid, [pid](const HidColl& c) {
                  // The other vendor collections are for configuration/firmware, not battery.
                  return c.page() == 0xFF00 && c.usage() == 0x0002 &&
-                        (c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 7 && IsLegacyVT3Pro(pid)));
+                        (c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 7 && UsesLegacyBatteryReport(pid)));
              })) {
             present.insert(c->path);
             auto& slot = g_rapoo[c->path];

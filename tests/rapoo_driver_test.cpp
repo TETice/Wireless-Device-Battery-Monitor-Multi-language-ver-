@@ -100,6 +100,15 @@ int main() {
     assert(ctx.out.size() == 1 && ctx.out[0].charging && ctx.out[0].percent == 37);
     assert(ctx.out[0].via == L"USB cable");
 
+    // Captured from 24AE:1200 with both FF00:0002 collections present.
+    ctx = {};
+    ctx.colls = { Collection(0x1200, L"sibling", 10), Collection(0x1200, L"rx1200", 7) };
+    reports = { { L"rx1200", { { 0xBB, 0xB0, 0x51, 0x46, 0x05, 0x01, 0x44 } } } };
+    PollRapoo(ctx);
+    assert(ctx.out.size() == 1 && ctx.out[0].key == L"rapoo:1200");
+    assert(ctx.out[0].percent == 68 && !ctx.out[0].charging);
+    assert(ctx.out[0].via == L"2.4 GHz receiver");
+
     // VT1 Pro Max uses the same BB report (issue #136 captures).
     ctx = {};
     ctx.colls = { Collection(0x1233, L"vt1pm", 7) };

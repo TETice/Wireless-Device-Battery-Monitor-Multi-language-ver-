@@ -99,9 +99,10 @@ BB B0 [mode] [DPI low] [DPI high] [battery state] [percentage]
 
 For this legacy format, states 1/2 mean discharging/charging. A charging percentage of `7F` means
 unknown and is preserved as unknown. Transition state 0, unrelated `BC` reports, malformed packets,
-and percentages above 100 are ignored. Legacy support has automated coverage, but has not been
-verified with a physical legacy mouse here. This interpretation is restricted to product IDs
-`1215/4415` (VT3 Pro), `1233/4433` (VT1 Pro Max) and their 7-byte input collection.
+and percentages above 100 are ignored. Legacy support has automated coverage and a live receiver capture. This interpretation is restricted to product IDs
+`1215/4415` (VT3 Pro), `1233/4433` (VT1 Pro Max) and receiver 1200, on their 7-byte input collection.
+The 24AE:1200 receiver pushed BB B0 51 46 05 01 44 (68%, discharging) on Windows.
+Its separate 10-byte collection is skipped.
 
 The VT1 Pro Max (receiver `24AE:1233`, cable `24AE:4433`, mouse firmware 222, dongle firmware 213)
 was added from USBPcap captures its owner attached to issue #136. The `--dump` output lists the
