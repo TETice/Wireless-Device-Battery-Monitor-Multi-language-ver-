@@ -1,4 +1,5 @@
 #include "widget.h"
+#include "refresh_intervals.h"
 
 #include "i18n.h"
 
@@ -148,7 +149,7 @@ DWORD WINAPI WidgetsButtonThread(LPVOID) {
     IUIAutomationElement* btn = nullptr;
     HWND btnBar = nullptr;
     for (;;) {
-        WaitForSingleObject(g_wbWake, btnBar ? 5000 : INFINITE);  // no widget (tray-icon mode): sleep until one
+        WaitForSingleObject(g_wbWake, btnBar ? intervals::geometry.value.load() * 1000 : INFINITE);  // no widget (tray-icon mode): sleep until one
         AcquireSRWLockShared(&g_wbLock);
         HWND bar = g_wbTaskbar;
         ReleaseSRWLockShared(&g_wbLock);

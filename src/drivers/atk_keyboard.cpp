@@ -8,13 +8,14 @@
 // not woken. This app does not watch keyboard input, so it asks at most every 10 minutes over the receiver
 // instead (every poll on the cable, which powers the keyboard anyway).
 #include "drivers.h"
+#include "../refresh_intervals.h"
 
 #include <map>
 
 namespace {
 
 constexpr USHORT kVid = 0x320F, kReceiver = 0x5088, kCable = 0x5055;
-constexpr ULONGLONG kReceiverIntervalMs = 10 * 60 * 1000;
+
 
 bool ReadBattery(const HidColl& c, int& percent, bool& charging) {
     static USHORT seq = 0;
@@ -44,7 +45,7 @@ bool ReadBattery(const HidColl& c, int& percent, bool& charging) {
 
 }  // namespace
 
-void PollAtkKeyboard(PollContext& ctx) {
+void PollAtkKeyboard(PollContext& ctx, bool manualRefresh) {
     static ULONGLONG lastAsk = 0;
     static int lastPercent = -1;
     static bool lastCharging = false;
@@ -63,7 +64,7 @@ void PollAtkKeyboard(PollContext& ctx) {
             s.via = cable ? L"USB cable" : L"2.4 GHz receiver";
             s.graceSec = 1800;
             ULONGLONG now = GetTickCount64();
-            bool ask = cable || !lastAsk || now - lastAsk >= kReceiverIntervalMs;
+            bool ask = manualRefresh || cable || !lastAsk || now - lastAsk >= intervals::atk.value.load() * 60000ULL;
             int percent = -1;
             bool charging = false;
             if (ask) {

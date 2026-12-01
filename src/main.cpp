@@ -6,6 +6,7 @@
 #include <hidclass.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <map>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "devices.h"
+#include "refresh_intervals.h"
 #include "i18n.h"
 #include "labels.h"
 #include "report.h"
@@ -26,13 +28,13 @@ constexpr UINT WM_RESULTS = WM_APP + 2;
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
-constexpr DWORD POLL_INTERVAL_MS = 60 * 1000;
+intervals::Setting* const kIntervals[] = { &intervals::scan, &intervals::atk, &intervals::layout, &intervals::geometry };
 constexpr int LOW_BATTERY = 15;
 constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET,
+    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
@@ -47,6 +49,8 @@ const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
 
 HINSTANCE g_inst;
 HWND g_hwnd;
+std::atomic<bool> g_pauseFullscreen{false};
+LONG g_manualRefreshPending = 0;
 HANDLE g_refreshEvt, g_stopEvt, g_worker;
 UINT g_taskbarCreatedMsg;
 bool g_lightTaskbar;
@@ -163,6 +167,47 @@ bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
 void SaveBoolSetting(const wchar_t* name, bool on) {
     DWORD v = on ? 1 : 0;
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &v, sizeof(v));
+}
+
+INT_PTR CALLBACK IntervalDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(dlg, T(L"Refresh intervals"));
+        SetDlgItemTextW(dlg, IDOK, T(L"OK"));
+        SetDlgItemTextW(dlg, IDCANCEL, T(L"Cancel"));
+        for (int i = 0; i < (int)ARRAYSIZE(kIntervals); ++i) {
+            auto& setting = *kIntervals[i];
+            std::wstring label = std::wstring(T(setting.label)) + L"  [1-" + std::to_wstring(setting.maximum) + L"]";
+            SetDlgItemTextW(dlg, 200 + i, label.c_str());
+            SetDlgItemInt(dlg, 100 + i, setting.value.load(), FALSE);
+        }
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        DWORD values[ARRAYSIZE(kIntervals)]{};
+        for (int i = 0; i < (int)ARRAYSIZE(kIntervals); ++i) {
+            BOOL valid = FALSE;
+            values[i] = GetDlgItemInt(dlg, 100 + i, &valid, FALSE);
+            if (!valid || values[i] < 1 || values[i] > kIntervals[i]->maximum) {
+                MessageBeep(MB_ICONWARNING);
+                SetFocus(GetDlgItem(dlg, 100 + i));
+                SendDlgItemMessageW(dlg, 100 + i, EM_SETSEL, 0, -1);
+                return TRUE;
+            }
+        }
+        for (int i = 0; i < (int)ARRAYSIZE(kIntervals); ++i) {
+            kIntervals[i]->value = values[i];
+            RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, kIntervals[i]->key, REG_DWORD, &values[i], sizeof(DWORD));
+        }
+        SetTimer(g_hwnd, TIMER_WIDGET, intervals::layout.value.load() * 1000, nullptr);
+        SetEvent(g_refreshEvt);
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 INT_PTR CALLBACK OffsetDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
@@ -722,6 +767,8 @@ void ShowMenu() {
         AppendMenuW(sub, MF_STRING, ID_LANG_ADD, T(L"Add your own language..."));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
     }
+    AppendMenuW(m, MF_STRING, ID_INTERVALS, T(L"Refresh intervals"));
+    AppendMenuW(m, MF_STRING | (g_pauseFullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN, T(L"Pause automatic refresh in fullscreen"));
     AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, T(L"Start with Windows"));
     AppendMenuW(m, MF_STRING, ID_REPORT, T(L"Request support for a device..."));
@@ -736,7 +783,18 @@ void ShowMenu() {
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     switch (cmd) {
-        case ID_REFRESH: SetEvent(g_refreshEvt); break;
+        case ID_INTERVALS:
+            DialogBoxW(g_inst, L"REFRESH_INTERVALS", g_hwnd, IntervalDialog);
+            break;
+        case ID_PAUSE_FULLSCREEN:
+            g_pauseFullscreen = !g_pauseFullscreen;
+            SaveBoolSetting(L"PauseFullscreen", g_pauseFullscreen);
+            SetEvent(g_refreshEvt);
+            break;
+        case ID_REFRESH:
+            InterlockedExchange(&g_manualRefreshPending, 1);
+            SetEvent(g_refreshEvt);
+            break;
         case ID_AUTOSTART: SetAutostart(!AutostartEnabled()); break;
         case ID_HIDE_LAST_KNOWN: SetHideLastKnown(!g_hideLastKnown); break;
         case ID_WIDGET_BACKGROUND: SetWidgetBackground(!g_widgetBackground); break;
@@ -814,15 +872,40 @@ std::vector<DeviceStatus> DemoDevices() {
     };
 }
 
+bool ForegroundIsFullscreen() {
+    HWND wnd = GetForegroundWindow();
+    if (!wnd || wnd == GetShellWindow() || IsIconic(wnd)) return false;
+    wchar_t cls[64]{};
+    GetClassNameW(wnd, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Progman") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) return false;
+    RECT client{};
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetClientRect(wnd, &client) ||
+        !GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTONULL), &monitor)) return false;
+    POINT origin{0, 0};
+    if (!ClientToScreen(wnd, &origin)) return false;
+    OffsetRect(&client, origin.x, origin.y);
+    const RECT& screen = monitor.rcMonitor;
+    return client.left <= screen.left && client.top <= screen.top &&
+           client.right >= screen.right && client.bottom >= screen.bottom;
+}
+
 DWORD WINAPI Worker(LPVOID) {
     // At sign-in a USB receiver may enumerate before its wireless link is ready.
     constexpr DWORD startupPollDelays[] = { 3000, 7000, 15000 };
     size_t startupPoll = 0;
     HANDLE events[2] = { g_stopEvt, g_refreshEvt };
     for (;;) {
-        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollAllDevices());
+        bool manualRefresh = InterlockedExchange(&g_manualRefreshPending, 0) != 0;
+        if (!manualRefresh && g_pauseFullscreen && ForegroundIsFullscreen()) {
+            // Skip this scan and wait for the next ordinary refresh.
+            if (WaitForMultipleObjects(2, events, FALSE, intervals::scan.value.load() * 1000) == WAIT_OBJECT_0) return 0;
+            continue;
+        }
+        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollAllDevices(manualRefresh));
         if (!PostMessageW(g_hwnd, WM_RESULTS, 0, (LPARAM)v)) delete v;
-        DWORD delay = POLL_INTERVAL_MS;
+        DWORD delay = intervals::scan.value.load() * 1000;
         if (startupPoll < ARRAYSIZE(startupPollDelays)) delay = startupPollDelays[startupPoll++];
         if (WaitForMultipleObjects(2, events, FALSE, delay) == WAIT_OBJECT_0) return 0;
     }
@@ -1004,6 +1087,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     DWORD offsetSize = sizeof(g_leftOffset);
     RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"LeftOffsetPixels", RRF_RT_REG_DWORD, nullptr, &g_leftOffset, &offsetSize);
     if (g_leftOffset > 65535) g_leftOffset = 0;
+    for (auto setting : kIntervals) {
+        DWORD value = 0, size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, setting->key, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
+            value >= 1 && value <= setting->maximum) setting->value = value;
+    }
+    g_pauseFullscreen = LoadBoolSetting(L"PauseFullscreen", false);
     g_leftSpace = LoadBoolSetting(L"LeftTaskbarSpace", false);
     widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
     g_stacked = LoadStacked();
@@ -1016,7 +1105,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     LoadOrder();
     Reconcile();
     UpdatePlaceholder();  // something to click on until the first poll finishes
-    SetTimer(g_hwnd, TIMER_WIDGET, 1000, nullptr);
+    SetTimer(g_hwnd, TIMER_WIDGET, intervals::layout.value.load() * 1000, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
 
     MSG m;

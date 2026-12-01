@@ -37,7 +37,7 @@ std::vector<std::pair<USHORT, USHORT>> IgnoredDevices() {
 
 }  // namespace
 
-std::vector<DeviceStatus> PollAllDevices() {
+std::vector<DeviceStatus> PollAllDevices(bool manualRefresh) {
     PollContext ctx;
     ctx.colls = EnumHid();
     auto ignored = IgnoredDevices();
@@ -51,7 +51,7 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollDareu(ctx);
     PollDarmoshark(ctx);
     PollAtkSerial(ctx);  // before Kysona, which shares the ATK vendor id
-    PollAtkKeyboard(ctx);
+    PollAtkKeyboard(ctx, manualRefresh);
     PollPulsar(ctx);     // before Kysona, which also scans the 3710 vendor id
     PollAtkBitmouse(ctx);  // before Kysona, which would probe the NK dongle with the wrong protocol
     PollKysona(ctx);
