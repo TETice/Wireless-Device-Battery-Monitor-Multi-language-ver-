@@ -1,4 +1,4 @@
-#include <winver.h>
+#include <windows.h>
 
 // App icon by nik-txt (app.svg, made by make_icon.py): white for the exe and dark themes, black for light ones.
 1 ICON "app.ico"
@@ -29,4 +29,14 @@ BEGIN
   BEGIN
     VALUE "Translation", 0x409, 1200
   END
+END
+
+LEFT_OFFSET DIALOGEX 0, 0, 178, 52
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Horizontal offset (pixels)"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT 101, 8, 7, 162, 14, ES_NUMBER | ES_AUTOHSCROLL
+    DEFPUSHBUTTON "OK", IDOK, 64, 30, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 120, 30, 50, 14
 END

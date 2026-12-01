@@ -100,3 +100,5 @@ USB base station = USB 底座
 USB cable = USB 線
 UWB base station = UWB 底座
 Wireless adapter = 無線轉接器
+Show on the left of the main taskbar = 顯示在主工作列左側
+Horizontal offset (pixels) = 水平偏移（像素）

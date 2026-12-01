@@ -113,3 +113,5 @@ USB base station =
 USB cable = 
 UWB base station = 
 Wireless adapter = 
+Show on the left of the main taskbar =
+Horizontal offset (pixels) =

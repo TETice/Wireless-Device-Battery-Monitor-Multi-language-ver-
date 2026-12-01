@@ -32,7 +32,7 @@ constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED,
+    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
@@ -55,6 +55,8 @@ bool g_useWidget = false;      // what is actually shown right now
 bool g_hideLastKnown = false;  // hide (last known) / asleep devices from taskbar and tray
 std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all", "main" or one monitor id
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
+bool g_leftSpace = false;
+DWORD g_leftOffset = 0;
 bool g_stacked = false;      // icon above the percentage (menu option)
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
 
@@ -161,6 +163,35 @@ bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
 void SaveBoolSetting(const wchar_t* name, bool on) {
     DWORD v = on ? 1 : 0;
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &v, sizeof(v));
+}
+
+INT_PTR CALLBACK OffsetDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(dlg, T(L"Horizontal offset (pixels)"));
+        SetDlgItemTextW(dlg, IDOK, T(L"OK"));
+        SetDlgItemTextW(dlg, IDCANCEL, T(L"Cancel"));
+        SetDlgItemInt(dlg, 101, g_leftOffset, FALSE);
+        SendDlgItemMessageW(dlg, 101, EM_SETLIMITTEXT, 5, 0);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        BOOL valid = FALSE;
+        UINT offset = GetDlgItemInt(dlg, 101, &valid, FALSE);
+        if (!valid || offset > 65535) {
+            MessageBeep(MB_ICONWARNING);
+            return TRUE;
+        }
+        g_leftOffset = offset;
+        RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"LeftOffsetPixels", REG_DWORD, &g_leftOffset, sizeof(g_leftOffset));
+        widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 bool LoadWidgetMode() { return LoadBoolSetting(L"TaskbarWidget", true); }
@@ -645,6 +676,8 @@ void ShowMenu() {
     AppendMenuW(m, MF_STRING | (g_wantWidget ? MF_CHECKED : 0), ID_MODE_WIDGET, T(L"Show on the taskbar (icon + percentage)"));
     AppendMenuW(m, MF_STRING | (!g_wantWidget ? MF_CHECKED : 0), ID_MODE_TRAY, T(L"Show as tray icons"));
     CheckMenuRadioItem(m, ID_MODE_WIDGET, ID_MODE_TRAY, g_wantWidget ? ID_MODE_WIDGET : ID_MODE_TRAY, MF_BYCOMMAND);
+    AppendMenuW(m, MF_STRING | (g_leftSpace ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_LEFT_SPACE, T(L"Show on the left of the main taskbar"));
+    AppendMenuW(m, MF_STRING | (g_wantWidget && g_leftSpace ? 0 : MF_GRAYED), ID_LEFT_OFFSET, T(L"Horizontal offset (pixels)"));
     UINT bgFlags = MF_STRING | (g_widgetBackground ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
     AppendMenuW(m, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
     AppendMenuW(m, MF_STRING | (g_stacked ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_STACKED, T(L"Icons above percentages (narrower)"));
@@ -712,6 +745,14 @@ void ShowMenu() {
         case ID_LANG_ADD: i18n::OpenUserFolder(); break;
         case ID_MONITOR_MAIN: SetWidgetMonitor(L"main"); break;
         case ID_BRAND_COLORS: SetBrandColors(!g_brandColors); break;
+        case ID_LEFT_OFFSET:
+            DialogBoxW(g_inst, L"LEFT_OFFSET", g_hwnd, OffsetDialog);
+            break;
+        case ID_LEFT_SPACE:
+            g_leftSpace = !g_leftSpace;
+            SaveBoolSetting(L"LeftTaskbarSpace", g_leftSpace);
+            widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
+            break;
         case ID_STACKED: SetStacked(!g_stacked); break;
         case ID_MODE_WIDGET: SetMode(true); break;
         case ID_MODE_TRAY: SetMode(false); break;
@@ -960,6 +1001,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_hideLastKnown = LoadHideLastKnown();
     g_widgetBackground = LoadWidgetBackground();
     g_brandColors = LoadBrandColors();
+    DWORD offsetSize = sizeof(g_leftOffset);
+    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"LeftOffsetPixels", RRF_RT_REG_DWORD, nullptr, &g_leftOffset, &offsetSize);
+    if (g_leftOffset > 65535) g_leftOffset = 0;
+    g_leftSpace = LoadBoolSetting(L"LeftTaskbarSpace", false);
+    widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
     g_stacked = LoadStacked();
     widget::SetStacked(g_stacked);
     widget::SetBackground(g_widgetBackground);  // remembered by the widget across re-creation

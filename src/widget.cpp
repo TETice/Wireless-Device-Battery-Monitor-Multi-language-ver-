@@ -77,6 +77,8 @@ struct Span {
     int tasksRight = 0;      // right edge of the last task button left of the clock (screen x)
 };
 std::vector<Span> g_spans;   // guarded by g_wbLock
+bool g_fixedLeft;
+int g_leftOffset;  // client pixels from the left edge of the primary taskbar
 bool g_wbMirrors;            // guarded by g_wbLock: measure secondary taskbars too
 
 IUIAutomationCondition* StringCondition(IUIAutomation* uia, PROPERTYID prop, const wchar_t* value) {
@@ -898,6 +900,12 @@ void SetBackground(bool on) {
     PaintAll();
 }
 
+void SetLeftPosition(bool on, int offset) {
+    g_fixedLeft = on;
+    g_leftOffset = offset;
+    if (g_wnd) Reposition();
+}
+
 void SetStacked(bool on) {
     g_stacked = on;
     PaintAll();
@@ -998,6 +1006,12 @@ bool Reposition() {
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery", L"TaskbarOffset",
                      RRF_RT_REG_DWORD, nullptr, &customOffset, &sz) == ERROR_SUCCESS) {
         left -= Px((int)customOffset);
+    }
+
+    if (g_fixedLeft && !rtl && IsXamlTaskbar(g_taskbar)) {
+        RECT client{};
+        GetClientRect(g_taskbar, &client);
+        left = std::min(g_leftOffset, std::max(0, (int)client.right - (int)g_size.cx));
     }
 
     // Windows 10: Explorer re-expands the task buttons on its own layout passes; narrow them again.
