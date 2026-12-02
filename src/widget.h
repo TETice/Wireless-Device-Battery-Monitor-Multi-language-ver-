@@ -31,6 +31,10 @@ void SetLightTheme(bool light);
 void SetBackground(bool on);
 // Icon above the percentage instead of beside it, when the taskbar is tall enough (kept across Create/Destroy).
 void SetStacked(bool on);
+// 显示设备图标、圆环和电量数字，任务栏组件重建时保留设置。
+void SetBatteryRing(bool on);
+// 按百分比调整 OUDUO 的设备图标和电量显示，并重新摆放任务栏组件。
+void SetOuduoScale(int percent);
 void SetLeftPosition(bool on, int offset);
 // Which taskbars show the strip: L"all" (default), L"main", or the id of one other monitor from
 // OtherMonitors() (then only that monitor shows it). Kept across Create/Destroy.

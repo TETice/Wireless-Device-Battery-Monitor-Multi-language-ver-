@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commctrl.h>
 
 // App icon by nik-txt (app.svg, made by make_icon.py): white for the exe and dark themes, black for light ones.
 1 ICON "app.ico"
@@ -39,6 +40,19 @@ BEGIN
     EDITTEXT 101, 8, 7, 162, 14, ES_NUMBER | ES_AUTOHSCROLL
     DEFPUSHBUTTON "OK", IDOK, 64, 30, 50, 14
     PUSHBUTTON "Cancel", IDCANCEL, 120, 30, 50, 14
+END
+
+OUDUO_SCALE DIALOGEX 0, 0, 178, 69
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Icon size"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 200, 8, 8, 162, 12
+    EDITTEXT 101, 8, 24, 62, 14, ES_NUMBER | ES_AUTOHSCROLL
+    CONTROL "", 102, "msctls_updown32", UDS_ALIGNRIGHT | UDS_SETBUDDYINT | UDS_ARROWKEYS, 59, 24, 11, 14
+    LTEXT "%", -1, 75, 26, 14, 10
+    DEFPUSHBUTTON "OK", IDOK, 64, 47, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 120, 47, 50, 14
 END
 
 REFRESH_INTERVALS DIALOGEX 0, 0, 250, 106

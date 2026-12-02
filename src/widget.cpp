@@ -7,6 +7,7 @@
 #include <uiautomation.h>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 
 namespace {
 
@@ -15,6 +16,8 @@ UINT g_clickMsg;
 bool g_light, g_hover;
 bool g_background;  // opaque rounded plate behind the text, for transparent / restyled taskbars
 bool g_stacked;     // icon above the percentage (menu option, PR #525)
+bool g_batteryRing; // 用圆环、设备图标和数字显示电量
+int g_ouduoScale = 100;
 bool g_vertical;    // the primary taskbar is docked left or right: one block per device, stacked (PR #321)
 std::vector<WidgetItem> g_items;
 std::wstring g_tipText;
@@ -377,6 +380,207 @@ struct Piece {
     int px = INT_MIN, py = 0;  // fixed top-left position (stacked and vertical layouts); INT_MIN = flow left to right
 };
 
+constexpr double kPi = 3.141592653589793;
+constexpr double kRingEndAngle = kPi / 6;  // 两端各偏离水平线 30°，可见圆弧共 240°
+
+// 电量沿可见圆弧填充，充电时跳过顶部的闪电缺口。
+Mask RingMask(int size, int percent, double topGap, double halfStroke) {
+    const double center = (size - 1) / 2.0;
+    const double radius = center - halfStroke;
+    Mask mask{ size, size, std::vector<BYTE>((size_t)size * size) };
+    auto drawArc = [&](double start, double end) {
+        const double startX = radius * std::cos(start), startY = radius * std::sin(start);
+        const double endX = radius * std::cos(end), endY = radius * std::sin(end);
+        auto distanceToArc = [&](double dx, double dy) {
+            double angle = std::atan2(dy, dx);
+            if (angle < start) angle += 2 * kPi;
+            // 超出角度范围时使用最近端点的距离，自然形成圆头。
+            if (angle < start || angle > end)
+                return std::min(std::hypot(dx - startX, dy - startY), std::hypot(dx - endX, dy - endY));
+            return std::abs(std::hypot(dx, dy) - radius);
+        };
+        constexpr double pixelCorner = 0.71;  // 像素中心到角点的距离
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++) {
+                double dx = x - center, dy = y - center;
+                if (std::abs(std::hypot(dx, dy) - radius) > halfStroke + pixelCorner) continue;
+                double distance = distanceToArc(dx, dy);
+                if (distance > halfStroke + pixelCorner) continue;
+                BYTE coverage = 255;
+                // 只沿弧线边缘做 4×4 采样，减少小尺寸圆弧和端点上的锯齿。
+                if (distance > halfStroke - pixelCorner) {
+                    int covered = 0;
+                    for (double oy : { -0.375, -0.125, 0.125, 0.375 })
+                        for (double ox : { -0.375, -0.125, 0.125, 0.375 })
+                            covered += distanceToArc(dx + ox, dy + oy) <= halfStroke;
+                    coverage = (BYTE)(covered * 255 / 16);
+                }
+                mask.a[y * size + x] = std::max(mask.a[y * size + x], coverage);
+            }
+    };
+    const double start = kPi - kRingEndAngle;
+    const double top = 3 * kPi / 2;
+    const double sideSweep = top - topGap - start;
+    const double sweep = 2 * sideSweep * percent / 100;
+    if (topGap > 0 && sweep > sideSweep) {
+        drawArc(start, top - topGap);
+        drawArc(top + topGap, top + topGap + sweep - sideSweep);
+    } else {
+        drawArc(start, start + sweep);
+    }
+    return mask;
+}
+
+// 在任务栏的小尺寸下绘制实心闪电，用子像素采样保留斜边的形状。
+Mask ChargingBoltMask(int height) {
+    const POINT outline[] = { {5, 0}, {0, 5}, {3, 5}, {2, 9}, {7, 3}, {4, 3} };
+    const int width = MulDiv(height, 7, 9);
+    Mask mask{ width, height, std::vector<BYTE>((size_t)width * height) };
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) {
+            int covered = 0;
+            for (double dy : { 0.25, 0.75 })
+                for (double dx : { 0.25, 0.75 }) {
+                    double sx = (x + dx) * 7 / width, sy = (y + dy) * 9 / height;
+                    bool inside = false;
+                    for (size_t i = 0, j = ARRAYSIZE(outline) - 1; i < ARRAYSIZE(outline); j = i++) {
+                        const auto& a = outline[i];
+                        const auto& b = outline[j];
+                        if ((a.y > sy) != (b.y > sy) && sx < a.x + (b.x - a.x) * (sy - a.y) / (b.y - a.y))
+                            inside = !inside;
+                    }
+                    covered += inside;
+                }
+            mask.a[y * width + x] = (BYTE)(covered * 255 / 4);
+        }
+    return mask;
+}
+
+// 调整字形的半像素位置，让奇偶宽度不同的图标和数字也共用圆弧的中心线。
+Mask AlignRingMask(Mask mask, int ringWidth) {
+    if (mask.w == 0 || (ringWidth - mask.w) % 2 == 0) return mask;
+    Mask aligned{ mask.w + 1, mask.h, std::vector<BYTE>((size_t)(mask.w + 1) * mask.h) };
+    for (int y = 0; y < mask.h; y++) {
+        const BYTE* src = mask.a.data() + y * mask.w;
+        BYTE* dst = aligned.a.data() + y * aligned.w;
+        dst[0] = (BYTE)((src[0] + 1) / 2);
+        for (int x = 1; x < mask.w; x++) dst[x] = (BYTE)((src[x - 1] + src[x] + 1) / 2);
+        dst[mask.w] = (BYTE)((src[mask.w - 1] + 1) / 2);
+    }
+    return aligned;
+}
+
+// 底部读数与圆弧两端对齐，充电时在顶部缺口显示闪电，设备图标保持居中。
+std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& height) {
+    const Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
+    const Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
+    const Rgb green = g_light ? Rgb{ 0, 130, 65 } : Rgb{ 67, 215, 135 };
+    const int padding = Px(8), gap = MulDiv(size, 6, 22);
+    const int glyphGap = MulDiv(size, 2, 22);
+    const double center = (size - 1) / 2.0, halfStroke = size / 20.0, radius = center - halfStroke;
+    const double endY = center + radius * std::sin(kRingEndAngle);
+    const int arcTop = (int)std::ceil(2 * halfStroke + 0.5);
+    const int arcBottom = (int)std::ceil(endY + halfStroke + 0.5);
+    const int labelGap = (int)std::floor(2 * (radius * std::cos(kRingEndAngle) - halfStroke)) - Px(1);
+    const int iconSize = size * 5 / 12, padSize = size * 7 / 12;
+    const int textSize = std::max(Px(6), MulDiv(size, 7, 22));
+    HFONT icons = MakeFont(iconSize, FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
+    HFONT pad = MakeFont(padSize, FW_NORMAL, L"Segoe UI Emoji", L"Segoe UI Symbol");
+    HFONT text = MakeFont(textSize, FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
+    HFONT caption = MakeFont(MulDiv(size, 6, 22), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
+    // 让顶部闪电更紧凑，给圆弧中央的设备图标留出空间。
+    Mask bolt = ChargingBoltMask(std::max(Px(5), MulDiv(size, 5, 22)));
+    const double boltGap = std::asin((bolt.w / 2.0 + halfStroke + Px(1)) / radius);
+    const Mask chargingBolt = AlignRingMask(std::move(bolt), size);
+
+    std::vector<Piece> out;
+    int offset = padding;
+    for (const auto& it : g_items) {
+        int a = it.dim ? 120 : 255;
+        Rgb color = it.charging ? green : it.percent >= 0 && it.percent <= 20 ? red : fg;
+        BrandColor brand = AccentColor(it.accent, g_light);
+        Rgb iconColor = it.accent == Accent::None ? fg : Rgb{ brand.r, brand.g, brand.b };
+        bool hasPercent = it.percent >= 0;
+        std::wstring t = !it.text.empty() ? it.text : hasPercent ? std::to_wstring(it.percent) : L"?";
+        Mask label = RenderMask(t, text, g_light);
+        // 紧凑布局下缩小三位数字，让它仍能放在两端之间。
+        if (it.text.empty() && label.w > labelGap) {
+            HFONT fitted = MakeFont(textSize * labelGap / label.w, FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
+            label = RenderMask(t, fitted, g_light);
+            DeleteObject(fitted);
+        }
+        // 将读数再往下放，给中间设备图标及其顶部留白腾出空间。
+        int bottomY = (label.w <= labelGap ? (int)std::lround(endY - (label.h - 1) / 3.0) : arcBottom) + glyphGap;
+        label = AlignRingMask(std::move(label), size);
+        int slotW = std::max(size, label.w);
+        int slotX = g_vertical ? (barW - slotW) / 2 : offset;
+        int x = slotX + (slotW - size) / 2;
+
+        double topGap = it.charging ? boltGap : 0;
+        int topY = it.charging ? (int)std::lround(center - radius * std::cos(boltGap) - (chargingBolt.h - 1) / 2.0) : 0;
+        // 按圆弧和读数实际占用的高度居中，与旁边的托盘图标对齐。
+        int top = std::min(0, topY);
+        int blockH = std::max(arcBottom, bottomY + label.h) - top;
+        int y = (g_vertical ? offset : (barH - blockH) / 2) - top;
+
+        // 充电优先显示绿色。进度为零或充电时暂缺读数，只给轨道着色。
+        Piece background{ RingMask(size, 100, topGap, halfStroke), it.percent == 0 || (!hasPercent && it.charging) ? color : fg, a / 4, 0 };
+        background.px = x;
+        background.py = y;
+        out.push_back(std::move(background));
+        if (it.percent > 0) {
+            Piece fill{ RingMask(size, std::min(it.percent, 100), topGap, halfStroke), color, a, 0 };
+            fill.px = x;
+            fill.py = y;
+            out.push_back(std::move(fill));
+        }
+        bool gamepad = it.kind == DeviceKind::Gamepad;
+        std::wstring symbol = gamepad ? L"\U0001F3AE" : std::wstring(1, Glyph(it.kind, it.bluetooth));
+        Mask device = RenderMask(symbol, gamepad ? pad : icons, g_light);
+        // 充电时从闪电底部开始留白，普通状态下从顶部弧线的内侧开始留白。
+        int contentTop = (it.charging ? topY + chargingBolt.h : arcTop) + glyphGap;
+        int deviceRoom = bottomY - contentTop - Px(1);
+        // 紧凑任务栏同时显示闪电和三位数字时，缩小中间图标给两端留出空间。
+        if (device.h > deviceRoom) {
+            int fontSize = std::max(1, (gamepad ? padSize : iconSize) * deviceRoom / device.h);
+            HFONT fitted = gamepad ? MakeFont(fontSize, FW_NORMAL, L"Segoe UI Emoji", L"Segoe UI Symbol")
+                                   : MakeFont(fontSize, FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
+            device = RenderMask(symbol, fitted, g_light);
+            DeleteObject(fitted);
+        }
+        Piece icon{ AlignRingMask(std::move(device), size), iconColor, a, 0 };
+        icon.px = x + (size - icon.m.w) / 2;
+        icon.py = y + std::max(contentTop, std::min((size - icon.m.h) / 2, bottomY - icon.m.h - Px(1)));
+        int glyph = (int)out.size();
+        out.push_back(std::move(icon));
+        if (it.charging) {
+            Piece marker{ chargingBolt, fg, a, 0 };
+            marker.px = x + (size - marker.m.w) / 2;
+            marker.py = y + topY;
+            out.push_back(std::move(marker));
+        }
+        Piece value{ std::move(label), fg, a, 0 };
+        value.px = x + (size - value.m.w) / 2;
+        value.py = y + bottomY;
+        out.push_back(std::move(value));
+        if (!it.label.empty()) {
+            Piece c{ RenderMask(it.label, caption, g_light), fg, a, 0 };
+            c.anchor = glyph;
+            c.bx = out[glyph].m.w - c.m.w + Px(2);
+            c.by = std::min(out[glyph].m.h + Px(1), y + bottomY - out[glyph].py - Px(1)) - c.m.h;
+            out.push_back(std::move(c));
+        }
+        offset += (g_vertical ? blockH : slotW) + gap;
+    }
+    DeleteObject(icons);
+    DeleteObject(pad);
+    DeleteObject(text);
+    DeleteObject(caption);
+    width = g_vertical ? barW : offset - gap + padding;
+    height = g_vertical ? offset - gap + padding : barH;
+    return out;
+}
+
 // Three arrangements of the same pieces:
 //  * normal: "[icon] 30%  [icon] 93%" in one row (unchanged default)
 //  * stacked (menu option, from PR #525): each device's icon above its percentage, to save width;
@@ -384,6 +588,11 @@ struct Piece {
 //  * vertical (left / right taskbar, from PR #321): one device per row block, stacked top to bottom
 // `width` and `height` return the strip's size; in the vertical layout the width is the bar's.
 std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
+    if (g_batteryRing && !g_items.empty()) {
+        int preferred = MulDiv(Px(22), g_ouduoScale, 100);
+        int size = std::min(preferred, (g_vertical ? barW : barH) - Px(4));
+        if (size >= std::min(preferred, Px(20))) return LayoutRings(barW, barH, size, width, height);
+    }
     Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
     Rgb charge = g_light ? Rgb{ 0, 120, 212 } : Rgb{ 96, 205, 255 };
@@ -909,6 +1118,21 @@ void SetLeftPosition(bool on, int offset) {
 
 void SetStacked(bool on) {
     g_stacked = on;
+    PaintAll();
+    if (g_wnd) Reposition();
+}
+
+// 切换圆环样式后重绘各显示器上的组件，并按新宽度重新定位。
+void SetBatteryRing(bool on) {
+    g_batteryRing = on;
+    PaintAll();
+    if (g_wnd) Reposition();
+}
+
+// 保存当前比例到组件状态，按新尺寸重绘和定位各显示器上的组件。
+void SetOuduoScale(int percent) {
+    g_ouduoScale = percent;
+    if (!g_batteryRing) return;
     PaintAll();
     if (g_wnd) Reposition();
 }

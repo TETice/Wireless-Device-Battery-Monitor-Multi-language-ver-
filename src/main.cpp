@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <dbt.h>
+#include <commctrl.h>
 #include <initguid.h>
 #include <hidclass.h>
 
@@ -30,11 +31,12 @@ constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 intervals::Setting* const kIntervals[] = { &intervals::scan, &intervals::atk, &intervals::layout, &intervals::geometry };
 constexpr int LOW_BATTERY = 15;
+constexpr DWORD kMinOuduoScale = 75, kMaxOuduoScale = 150;
 constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS,
+    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_THEME_ORIGINAL, ID_THEME_OUDUO, ID_OUDUO_SCALE,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
@@ -62,6 +64,8 @@ bool g_widgetBackground = false;  // draw a plate behind the taskbar text (trans
 bool g_leftSpace = false;
 DWORD g_leftOffset = 0;
 bool g_stacked = false;      // icon above the percentage (menu option)
+bool g_batteryRing = false;  // 设备图标、电量圆环和底部读数
+DWORD g_ouduoScale = 100;    // OUDUO 的整体比例，以默认尺寸为 100%
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
 
 struct TrayEntry {
@@ -167,6 +171,44 @@ bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
 void SaveBoolSetting(const wchar_t* name, bool on) {
     DWORD v = on ? 1 : 0;
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &v, sizeof(v));
+}
+
+// 初始化比例输入框与微调箭头，用户确认后保存设置并重绘 OUDUO。
+INT_PTR CALLBACK OuduoScaleDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowTextW(dlg, T(L"Icon size"));
+        std::wstring range = std::wstring(T(L"Overall scale")) + L"  [" + std::to_wstring(kMinOuduoScale) + L"-" + std::to_wstring(kMaxOuduoScale) + L"]";
+        SetDlgItemTextW(dlg, 200, range.c_str());
+        SetDlgItemTextW(dlg, IDOK, T(L"OK"));
+        SetDlgItemTextW(dlg, IDCANCEL, T(L"Cancel"));
+        SendDlgItemMessageW(dlg, 101, EM_SETLIMITTEXT, 3, 0);
+        SendDlgItemMessageW(dlg, 102, UDM_SETBUDDY, (WPARAM)GetDlgItem(dlg, 101), 0);
+        SendDlgItemMessageW(dlg, 102, UDM_SETRANGE32, kMinOuduoScale, kMaxOuduoScale);
+        UDACCEL step{ 0, 5 };
+        SendDlgItemMessageW(dlg, 102, UDM_SETACCEL, 1, (LPARAM)&step);
+        SendDlgItemMessageW(dlg, 102, UDM_SETPOS32, 0, g_ouduoScale);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        BOOL valid = FALSE;
+        UINT scale = GetDlgItemInt(dlg, 101, &valid, FALSE);
+        if (!valid || scale < kMinOuduoScale || scale > kMaxOuduoScale) {
+            MessageBeep(MB_ICONWARNING);
+            SetFocus(GetDlgItem(dlg, 101));
+            SendDlgItemMessageW(dlg, 101, EM_SETSEL, 0, -1);
+            return TRUE;
+        }
+        g_ouduoScale = scale;
+        RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"OuduoScale", REG_DWORD, &g_ouduoScale, sizeof(g_ouduoScale));
+        widget::SetOuduoScale((int)g_ouduoScale);
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 INT_PTR CALLBACK IntervalDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
@@ -660,6 +702,13 @@ void SetStacked(bool on) {
     widget::SetStacked(on);
 }
 
+// 保存圆环样式开关，并立即刷新任务栏组件。
+void SetBatteryRing(bool on) {
+    g_batteryRing = on;
+    SaveBoolSetting(L"BatteryRing", on);
+    widget::SetBatteryRing(on);
+}
+
 void SetBrandColors(bool on) {
     g_brandColors = on;
     SaveBrandColors(on);
@@ -725,7 +774,14 @@ void ShowMenu() {
     AppendMenuW(m, MF_STRING | (g_wantWidget && g_leftSpace ? 0 : MF_GRAYED), ID_LEFT_OFFSET, T(L"Horizontal offset (pixels)"));
     UINT bgFlags = MF_STRING | (g_widgetBackground ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
     AppendMenuW(m, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
-    AppendMenuW(m, MF_STRING | (g_stacked ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_STACKED, T(L"Icons above percentages (narrower)"));
+    AppendMenuW(m, MF_STRING | (g_stacked ? MF_CHECKED : 0) | (g_wantWidget && !g_batteryRing ? 0 : MF_GRAYED), ID_STACKED, T(L"Icons above percentages (narrower)"));
+    // 主题互斥，沿用已保存的圆环开关恢复选中项。
+    HMENU themes = CreatePopupMenu();
+    AppendMenuW(themes, MF_STRING, ID_THEME_ORIGINAL, L"臻选原皮");
+    AppendMenuW(themes, MF_STRING, ID_THEME_OUDUO, L"OUDUO");
+    CheckMenuRadioItem(themes, ID_THEME_ORIGINAL, ID_THEME_OUDUO, g_batteryRing ? ID_THEME_OUDUO : ID_THEME_ORIGINAL, MF_BYCOMMAND);
+    AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)themes, L"主题");
+    AppendMenuW(m, MF_STRING | (g_wantWidget && g_batteryRing ? 0 : MF_GRAYED), ID_OUDUO_SCALE, T(L"Icon size..."));
     // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
     auto monitors = widget::OtherMonitors();
     if (monitors.size() > 31) monitors.resize(31);
@@ -812,6 +868,14 @@ void ShowMenu() {
             widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
             break;
         case ID_STACKED: SetStacked(!g_stacked); break;
+        case ID_THEME_ORIGINAL: SetBatteryRing(false); break;
+        case ID_THEME_OUDUO: SetBatteryRing(true); break;
+        case ID_OUDUO_SCALE: {
+            INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_UPDOWN_CLASS };
+            InitCommonControlsEx(&controls);
+            DialogBoxW(g_inst, L"OUDUO_SCALE", g_hwnd, OuduoScaleDialog);
+            break;
+        }
         case ID_MODE_WIDGET: SetMode(true); break;
         case ID_MODE_TRAY: SetMode(false); break;
         case ID_SUPPORT: ShellExecuteW(nullptr, L"open", L"https://github.com/sponsors/krisgfx9", nullptr, nullptr, SW_SHOWNORMAL); break;
@@ -1097,6 +1161,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
     g_stacked = LoadStacked();
     widget::SetStacked(g_stacked);
+    g_batteryRing = LoadBoolSetting(L"BatteryRing", false);
+    DWORD scaleSize = sizeof(g_ouduoScale);
+    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"OuduoScale", RRF_RT_REG_DWORD, nullptr, &g_ouduoScale, &scaleSize);
+    if (g_ouduoScale < kMinOuduoScale || g_ouduoScale > kMaxOuduoScale) g_ouduoScale = 100;
+    widget::SetOuduoScale((int)g_ouduoScale);
+    widget::SetBatteryRing(g_batteryRing);
     widget::SetBackground(g_widgetBackground);  // remembered by the widget across re-creation
     i18n::Init();
     g_widgetMonitor = LoadWidgetMonitor();
