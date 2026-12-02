@@ -29,18 +29,25 @@ constexpr UINT WM_RESULTS = WM_APP + 2;
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
+constexpr UINT_PTR TIMER_ROTATE = 3;
+enum class DeviceDisplay : DWORD { All, Lowest, Rotate };
+DeviceDisplay g_deviceDisplay = DeviceDisplay::All;
+DWORD g_rotateSeconds = 5;
+bool g_rotating = false;
+int g_lowestThreshold = -1, g_lowestLimit = -1;
+std::wstring g_currentDevice;
 intervals::Setting* const kIntervals[] = { &intervals::scan, &intervals::atk, &intervals::layout, &intervals::geometry };
 constexpr int LOW_BATTERY = 15;
 constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_BIND_DJI,
+    ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_THEME_CLASSIC, ID_THEME_RING, ID_THEME_COLOR, ID_RING_GAP, ID_SHOW_ALL, ID_SHOW_LOWEST, ID_ROTATE, ID_ROTATE_TIME, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_BIND_DJI, ID_LOWEST_THRESHOLD, ID_LOWEST_LIMIT,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
-    ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
+    ID_RING_SCALE = 260, ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
 };
-enum DeviceCmd : UINT { DEV_TOGGLE, DEV_LEFT, DEV_RIGHT, DEV_STRIDE = 4 };
+enum DeviceCmd : UINT { DEV_TOGGLE, DEV_LEFT, DEV_RIGHT, DEV_THRESHOLD, DEV_ICON = 4, DEV_COLOR = 16, DEV_STRIDE = 32 };
 
 const wchar_t* kAppName = L"Wireless Battery";
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -60,10 +67,14 @@ bool g_useWidget = false;      // what is actually shown right now
 bool g_hideLastKnown = false;  // hide (last known) / asleep devices from taskbar and tray
 std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all", "main" or one monitor id
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
+enum class TaskbarTheme : DWORD { Classic, Ring, Color };
+TaskbarTheme g_theme = TaskbarTheme::Classic;
+constexpr DWORD kRingSizes[] = {75, 100, 125, 150};
+DWORD g_ringSize = 100;
+int g_ringGap = -1;
 bool g_leftSpace = false;
 DWORD g_leftOffset = 0;
 bool g_stacked = false;      // icon above the percentage (menu option)
-bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
 
 struct TrayEntry {
     UINT uid = 0;
@@ -155,10 +166,6 @@ void SaveOrder() {
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"DeviceOrder", REG_MULTI_SZ, multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
 }
 
-bool IsEntryHidden(const TrayEntry& e) {
-    return IsHidden(e.st.key) || (g_hideLastKnown && (e.st.asleep || (e.st.percent < 0 && e.lastPct >= 0)));
-}
-
 bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
     DWORD v = defaultVal ? 1 : 0, sz = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz);
@@ -209,6 +216,54 @@ INT_PTR CALLBACK IntervalDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
         return TRUE;
     }
     return FALSE;
+}
+
+struct NumberOption {
+    const wchar_t* title;
+    const wchar_t* hint;
+    int value, minimum, maximum;
+    bool blankAllowed;
+};
+
+INT_PTR CALLBACK NumberDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        auto* opt = reinterpret_cast<NumberOption*>(lp);
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        SetWindowTextW(dlg, T(opt->title));
+        SetDlgItemTextW(dlg, 102, T(opt->hint));
+        SetDlgItemTextW(dlg, IDOK, T(L"OK"));
+        SetDlgItemTextW(dlg, IDCANCEL, T(L"Cancel"));
+        if (opt->value >= 0) SetDlgItemInt(dlg, 101, opt->value, FALSE);
+        SendDlgItemMessageW(dlg, 101, EM_SETLIMITTEXT, 3, 0);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        auto* opt = reinterpret_cast<NumberOption*>(GetWindowLongPtrW(dlg, DWLP_USER));
+        BOOL valid = FALSE;
+        int n = (int)GetDlgItemInt(dlg, 101, &valid, FALSE);
+        if (opt->blankAllowed && !GetWindowTextLengthW(GetDlgItem(dlg, 101))) n = -1;
+        else if (!valid || n < opt->minimum || n > opt->maximum) {
+            MessageBeep(MB_ICONWARNING);
+            SetFocus(GetDlgItem(dlg, 101));
+            return TRUE;
+        }
+        opt->value = n;
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool EditNumber(NumberOption& option) {
+    return DialogBoxParamW(g_inst, L"RING_GAP", g_hwnd, NumberDialog, reinterpret_cast<LPARAM>(&option)) == IDOK;
+}
+
+void SaveNumber(const wchar_t* key, DWORD value) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, key, REG_DWORD, &value, sizeof(value));
 }
 
 INT_PTR CALLBACK OffsetDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
@@ -263,8 +318,6 @@ void SetWidgetMonitor(const std::wstring& v) {
 }
 bool LoadStacked() { return LoadBoolSetting(L"StackedLayout", false); }
 void SaveStacked(bool on) { SaveBoolSetting(L"StackedLayout", on); }
-bool LoadBrandColors() { return LoadBoolSetting(L"BrandColors", false); }
-void SaveBrandColors(bool on) { SaveBoolSetting(L"BrandColors", on); }
 
 bool AutostartEnabled() {
     wchar_t buf[MAX_PATH * 2];
@@ -385,7 +438,62 @@ HICON RenderIcon(const std::wstring& text, int barPct, Rgb textColor, Rgb barCol
 
 Rgb Foreground() { return g_lightTaskbar ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }; }
 
-Accent AccentFor(const DeviceStatus& s) { return g_brandColors ? BrandOf(s) : Accent::None; }
+struct DeviceStyle { DWORD icon = 0, color = 0, below = 0; };
+std::map<std::wstring, DeviceStyle> g_styles;
+const wchar_t* const kIconNames[] = {L"Automatic icon", L"Mouse", L"Keyboard", L"Headphones", L"Gamepad", L"Phone", L"Microphone", L"Speaker"};
+const DeviceKind kIconKinds[] = {DeviceKind::Other, DeviceKind::Mouse, DeviceKind::Keyboard, DeviceKind::Headset,
+                                 DeviceKind::Gamepad, DeviceKind::Phone, DeviceKind::Microphone, DeviceKind::Speaker};
+const wchar_t* const kColorNames[] = {L"Follow theme", L"Monochrome", L"Green", L"Blue", L"Purple", L"Orange", L"Red", L"Yellow"};
+const Accent kColors[] = {Accent::None, Accent::None, Accent::Razer, Accent::Logitech, Accent::CoolerMaster,
+                          Accent::SteelSeries, Accent::HyperX, Accent::Corsair};
+const wchar_t* kStyleKey = L"Software\\WirelessBattery\\DeviceStyles";
+
+DeviceStyle& StyleFor(const std::wstring& key) {
+    auto [it, added] = g_styles.try_emplace(key);
+    if (added) {
+        DWORD threshold = 0, size = sizeof(threshold);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery\\Thresholds", key.c_str(), RRF_RT_REG_DWORD,
+                         nullptr, &threshold, &size) == ERROR_SUCCESS && threshold <= 100) it->second.below = threshold;
+        DWORD data = 0;
+        size = sizeof(data);
+        if (RegGetValueW(HKEY_CURRENT_USER, kStyleKey, key.c_str(), RRF_RT_REG_DWORD, nullptr, &data, &size) == ERROR_SUCCESS) {
+            DWORD icon = data & 0xffff, color = data >> 16;
+            if (icon < ARRAYSIZE(kIconNames)) it->second.icon = icon;
+            if (color < ARRAYSIZE(kColorNames)) it->second.color = color;
+        }
+    }
+    return it->second;
+}
+
+bool IsEntryHidden(const TrayEntry& e) {
+    DWORD below = StyleFor(e.st.key).below;
+    if (below && (e.st.percent < 0 || (DWORD)e.st.percent >= below)) return true;
+    return IsHidden(e.st.key) || (g_hideLastKnown && (e.st.asleep || (e.st.percent < 0 && e.lastPct >= 0)));
+}
+
+DeviceKind IconKind(const DeviceStatus& s) {
+    DWORD index = StyleFor(s.key).icon;
+    return index ? kIconKinds[index] : s.kind;
+}
+
+Accent AccentFor(const DeviceStatus& s) {
+    DWORD index = StyleFor(s.key).color;
+    if (index) return kColors[index];
+    if (g_theme == TaskbarTheme::Color && g_wantWidget) {
+        switch (IconKind(s)) {
+            case DeviceKind::Mouse: return Accent::Logitech;
+            case DeviceKind::Keyboard: return Accent::Razer;
+            case DeviceKind::Headset: return Accent::Jbl;
+            case DeviceKind::Gamepad: return Accent::PlayStation;
+            case DeviceKind::Phone: return Accent::Galaxy;
+            case DeviceKind::Microphone: return Accent::CoolerMaster;
+            case DeviceKind::Speaker: return Accent::Corsair;
+            default: return Accent::Steam;
+        }
+    }
+    return Accent::None;
+}
+
 
 HICON IconFor(int pct, bool charging, bool dim, Accent accent) {
     Rgb fg = Foreground();
@@ -532,18 +640,41 @@ std::vector<TrayEntry*> OrderedEntries(bool shownOnly) {
     return list;
 }
 
-void UpdateWidget() {
-    if (!g_useWidget) return;
+void UpdateWidget(bool advance = false) {
+    if (!g_useWidget) {
+        if (g_rotating) KillTimer(g_hwnd, TIMER_ROTATE);
+        g_rotating = false;
+        return;
+    }
     std::vector<TrayEntry*> list = OrderedEntries(true);
+    bool rotate = g_deviceDisplay == DeviceDisplay::Rotate && list.size() > 1;
+    if (rotate && !g_rotating) g_rotating = SetTimer(g_hwnd, TIMER_ROTATE, g_rotateSeconds * 1000, nullptr) != 0;
+    if (!rotate && g_rotating) { KillTimer(g_hwnd, TIMER_ROTATE); g_rotating = false; }
+    if (g_deviceDisplay == DeviceDisplay::Lowest) {
+        auto level = [](const TrayEntry* e) { return e->st.percent >= 0 ? e->st.percent : e->lastPct; };
+        list.erase(std::remove_if(list.begin(), list.end(), [&](auto e) {
+            int pct = level(e);
+            return pct < 0 || (g_lowestThreshold > 0 && pct >= g_lowestThreshold);
+        }), list.end());
+        std::stable_sort(list.begin(), list.end(), [&](auto a, auto b) { return level(a) < level(b); });
+        size_t limit = g_lowestLimit > 0 ? g_lowestLimit : 1;
+        if (list.size() > limit) list.resize(limit);
+    } else if (g_deviceDisplay == DeviceDisplay::Rotate && !list.empty()) {
+        auto selected = std::find_if(list.begin(), list.end(), [](auto e) { return e->st.key == g_currentDevice; });
+        if (selected == list.end() || (advance && ++selected == list.end())) selected = list.begin();
+        TrayEntry* entry = *selected;
+        g_currentDevice = entry->st.key;
+        list.assign(1, entry);
+    }
     // Two devices of one kind share an icon: give each a tiny caption so they can be told apart.
     std::vector<LabelInput> labelIn;
-    for (auto* e : list) labelIn.push_back({ e->st.kind, e->st.name });
+    for (auto* e : list) labelIn.push_back({ IconKind(e->st), e->st.name });
     std::vector<std::wstring> labels = ShortLabels(labelIn, 3);
     std::vector<WidgetItem> items;
     std::wstring tip;
     for (auto* e : list) {
         WidgetItem it;
-        it.kind = e->st.kind;
+        it.kind = IconKind(e->st);
         it.percent = e->st.percent >= 0 ? e->st.percent : e->lastPct;
         if (e->st.percent >= 0) it.text = T(e->st.levelText);
         it.charging = e->st.charging;
@@ -661,13 +792,6 @@ void SetStacked(bool on) {
     widget::SetStacked(on);
 }
 
-void SetBrandColors(bool on) {
-    g_brandColors = on;
-    SaveBrandColors(on);
-    RedrawAll();
-    UpdateWidget();
-}
-
 void ToggleHidden(const std::wstring& key) {
     if (!g_hidden.erase(key)) g_hidden.insert(key);
     SaveHidden();
@@ -700,7 +824,7 @@ void ShowMenu() {
     std::vector<std::wstring> keys;  // device index -> device key; menu id ID_DEVICE_FIRST + index * DEV_STRIDE + command
     std::vector<TrayEntry*> all = OrderedEntries(false), shown = OrderedEntries(true);
     if (all.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"No devices with battery info found"));
-    else AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"Point at a device to show, hide or move it"));
+
     for (TrayEntry* e : all) {
         const std::wstring& k = e->st.key;
         UINT base = ID_DEVICE_FIRST + (UINT)keys.size() * DEV_STRIDE;
@@ -713,20 +837,67 @@ void ShowMenu() {
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub, MF_STRING | (canLeft ? 0 : MF_GRAYED), base + DEV_LEFT, g_wantWidget ? T(L"Move left") : T(L"Move up"));
         AppendMenuW(sub, MF_STRING | (canRight ? 0 : MF_GRAYED), base + DEV_RIGHT, g_wantWidget ? T(L"Move right") : T(L"Move down"));
+        DWORD below = StyleFor(k).below;
+        std::wstring thresholdLabel = T(L"Show below battery level...");
+        if (below) thresholdLabel += L" (" + std::to_wstring(below) + L"%)";
+        AppendMenuW(sub, MF_STRING, base + DEV_THRESHOLD, thresholdLabel.c_str());
+        const auto& style = StyleFor(k);
+        HMENU icons = CreatePopupMenu(), colors = CreatePopupMenu();
+        for (UINT i = 0; i < ARRAYSIZE(kIconNames); ++i)
+            AppendMenuW(icons, MF_STRING, base + DEV_ICON + i, T(kIconNames[i]));
+        for (UINT i = 0; i < ARRAYSIZE(kColorNames); ++i)
+            AppendMenuW(colors, MF_STRING, base + DEV_COLOR + i, T(kColorNames[i]));
+        CheckMenuRadioItem(icons, base + DEV_ICON, base + DEV_ICON + ARRAYSIZE(kIconNames) - 1, base + DEV_ICON + style.icon, MF_BYCOMMAND);
+        CheckMenuRadioItem(colors, base + DEV_COLOR, base + DEV_COLOR + ARRAYSIZE(kColorNames) - 1, base + DEV_COLOR + style.color, MF_BYCOMMAND);
+        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)icons, T(L"Taskbar icon"));
+        AppendMenuW(sub, MF_POPUP, (UINT_PTR)colors, T(L"Accent color"));
         std::wstring line = e->st.name + L":  " + StatusText(*e) + L"   [" + T(e->st.via) + L"]";
         AppendMenuW(m, MF_POPUP | (IsHidden(k) ? 0 : MF_CHECKED), (UINT_PTR)sub, line.c_str());
         keys.push_back(k);
     }
-    AppendMenuW(m, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_wantWidget ? MF_CHECKED : 0), ID_MODE_WIDGET, T(L"Show on the taskbar (icon + percentage)"));
-    AppendMenuW(m, MF_STRING | (!g_wantWidget ? MF_CHECKED : 0), ID_MODE_TRAY, T(L"Show as tray icons"));
-    CheckMenuRadioItem(m, ID_MODE_WIDGET, ID_MODE_TRAY, g_wantWidget ? ID_MODE_WIDGET : ID_MODE_TRAY, MF_BYCOMMAND);
-    AppendMenuW(m, MF_STRING | (g_leftSpace ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_LEFT_SPACE, T(L"Show on the left of the main taskbar"));
-    AppendMenuW(m, MF_STRING | (g_wantWidget && g_leftSpace ? 0 : MF_GRAYED), ID_LEFT_OFFSET, T(L"Horizontal offset (pixels)"));
+    AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
+    HMENU modes = CreatePopupMenu();
+    AppendMenuW(modes, MF_STRING, ID_SHOW_ALL, T(L"All eligible devices"));
+    AppendMenuW(modes, MF_STRING, ID_SHOW_LOWEST, T(L"Prioritize the lowest-battery device"));
+    AppendMenuW(modes, MF_STRING, ID_ROTATE, T(L"Rotate one device at a time"));
+    CheckMenuRadioItem(modes, ID_SHOW_ALL, ID_ROTATE, ID_SHOW_ALL + (UINT)g_deviceDisplay, MF_BYCOMMAND);
+    AppendMenuW(modes, MF_SEPARATOR, 0, nullptr);
+    if (g_deviceDisplay == DeviceDisplay::Lowest) {
+        AppendMenuW(modes, MF_STRING, ID_LOWEST_THRESHOLD, T(L"Battery threshold..."));
+        AppendMenuW(modes, MF_STRING, ID_LOWEST_LIMIT, T(L"Maximum devices..."));
+    }
+    AppendMenuW(modes, MF_STRING, ID_ROTATE_TIME, T(L"Rotation interval..."));
+    AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)modes, T(L"Device display mode"));
+    HMENU display = CreatePopupMenu();
+    HMENU themes = CreatePopupMenu();
+    AppendMenuW(themes, MF_STRING, ID_THEME_CLASSIC, T(L"Classic"));
+    AppendMenuW(themes, MF_STRING, ID_THEME_RING, T(L"OUDUO battery ring"));
+    AppendMenuW(themes, MF_STRING, ID_THEME_COLOR, T(L"Color by device type"));
+    CheckMenuRadioItem(themes, ID_THEME_CLASSIC, ID_THEME_COLOR, ID_THEME_CLASSIC + (UINT)g_theme, MF_BYCOMMAND);
+    if (g_theme != TaskbarTheme::Ring) {
+        AppendMenuW(themes, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(themes, MF_STRING | (g_stacked ? MF_CHECKED : 0), ID_STACKED, T(L"Icons above percentages (narrower)"));
+    } else {
+        AppendMenuW(themes, MF_SEPARATOR, 0, nullptr);
+        HMENU sizes = CreatePopupMenu();
+        for (UINT i = 0; i < ARRAYSIZE(kRingSizes); ++i)
+            AppendMenuW(sizes, MF_STRING | (g_ringSize == kRingSizes[i] ? MF_CHECKED : 0), ID_RING_SCALE + i,
+                        (std::to_wstring(kRingSizes[i]) + L"%").c_str());
+        AppendMenuW(themes, MF_POPUP, (UINT_PTR)sizes, T(L"Ring size"));
+        AppendMenuW(themes, MF_STRING, ID_RING_GAP, T(L"Ring spacing..."));
+    }
+    AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)themes, T(L"Taskbar theme"));
+    AppendMenuW(display, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
+    AppendMenuW(display, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(display, MF_STRING | (g_wantWidget ? MF_CHECKED : 0), ID_MODE_WIDGET, T(L"Show on the taskbar (icon + percentage)"));
+    AppendMenuW(display, MF_STRING | (!g_wantWidget ? MF_CHECKED : 0), ID_MODE_TRAY, T(L"Show as tray icons"));
+    CheckMenuRadioItem(display, ID_MODE_WIDGET, ID_MODE_TRAY, g_wantWidget ? ID_MODE_WIDGET : ID_MODE_TRAY, MF_BYCOMMAND);
+    AppendMenuW(display, MF_STRING | (g_leftSpace ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_LEFT_SPACE, T(L"Show on the left of the main taskbar"));
+    AppendMenuW(display, MF_STRING | (g_wantWidget && g_leftSpace ? 0 : MF_GRAYED), ID_LEFT_OFFSET, T(L"Horizontal offset (pixels)"));
     UINT bgFlags = MF_STRING | (g_widgetBackground ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
-    AppendMenuW(m, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
-    AppendMenuW(m, MF_STRING | (g_stacked ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_STACKED, T(L"Icons above percentages (narrower)"));
+    AppendMenuW(display, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
     // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
     auto monitors = widget::OtherMonitors();
     if (monitors.size() > 31) monitors.resize(31);
@@ -746,10 +917,10 @@ void ShowMenu() {
             checked = ID_MONITOR_FIRST + 31;
         }
         CheckMenuRadioItem(sub, ID_MONITOR_ALL, ID_MONITOR_FIRST + 31, checked, MF_BYCOMMAND);
-        AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)sub, T(L"Show the widget on"));
+        AppendMenuW(display, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)sub, T(L"Show the widget on"));
     }
-    AppendMenuW(m, MF_STRING | (g_brandColors ? MF_CHECKED : 0), ID_BRAND_COLORS, T(L"Brand colors (Razer green, Logitech blue, ...)"));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)display, T(L"Display settings"));
+    HMENU settings = CreatePopupMenu();
     // Language: automatic, every built-in or user-added language (in its own name), and a way to add one.
     i18n::Init();  // picks up language files added since the last time
     auto languages = i18n::Available();
@@ -766,13 +937,13 @@ void ShowMenu() {
         CheckMenuRadioItem(sub, ID_LANG_AUTO, ID_LANG_FIRST + 63, checked, MF_BYCOMMAND);
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub, MF_STRING, ID_LANG_ADD, T(L"Add your own language..."));
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
+        AppendMenuW(settings, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
     }
-    if (dji::NeedsBinding()) AppendMenuW(m, MF_STRING, ID_BIND_DJI, T(L"Enable DJI microphone battery readings"));
-    AppendMenuW(m, MF_STRING, ID_INTERVALS, T(L"Refresh intervals"));
-    AppendMenuW(m, MF_STRING | (g_pauseFullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN, T(L"Pause automatic refresh in fullscreen"));
-    AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
-    AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, T(L"Start with Windows"));
+    if (dji::NeedsBinding()) AppendMenuW(settings, MF_STRING, ID_BIND_DJI, T(L"Enable DJI microphone battery readings"));
+    AppendMenuW(settings, MF_STRING, ID_INTERVALS, T(L"Refresh intervals"));
+    AppendMenuW(settings, MF_STRING | (g_pauseFullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN, T(L"Pause automatic refresh in fullscreen"));
+    AppendMenuW(settings, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, T(L"Start with Windows"));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)settings, T(L"Preferences"));
     AppendMenuW(m, MF_STRING, ID_REPORT, T(L"Request support for a device..."));
     AppendMenuW(m, MF_STRING, ID_SUPPORT, T(L"Support the project..."));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -810,7 +981,43 @@ void ShowMenu() {
         case ID_LANG_AUTO: SetLanguage(L""); break;
         case ID_LANG_ADD: i18n::OpenUserFolder(); break;
         case ID_MONITOR_MAIN: SetWidgetMonitor(L"main"); break;
-        case ID_BRAND_COLORS: SetBrandColors(!g_brandColors); break;
+        case ID_SHOW_ALL: case ID_SHOW_LOWEST: case ID_ROTATE:
+            g_deviceDisplay = (DeviceDisplay)(cmd - ID_SHOW_ALL);
+            SaveNumber(L"DeviceDisplay", (DWORD)g_deviceDisplay);
+            UpdateWidget();
+            break;
+        case ID_LOWEST_THRESHOLD: case ID_LOWEST_LIMIT: {
+            bool threshold = cmd == ID_LOWEST_THRESHOLD;
+            int& setting = threshold ? g_lowestThreshold : g_lowestLimit;
+            NumberOption n{threshold ? L"Battery threshold..." : L"Maximum devices...",
+                threshold ? L"Show below (%) 1-100. Leave blank for any level." : L"Maximum devices (1-999). Leave blank for one.",
+                setting, 1, threshold ? 100 : 999, true};
+            if (EditNumber(n)) {
+                setting = n.value;
+                SaveNumber(threshold ? L"LowestThreshold" : L"LowestLimit", setting);
+                UpdateWidget();
+            }
+            break;
+        }
+        case ID_ROTATE_TIME: {
+            NumberOption n{L"Rotation interval...", L"Seconds per device (1-300)", (int)g_rotateSeconds, 1, 300, false};
+            if (EditNumber(n)) {
+                g_rotateSeconds = n.value;
+                SaveNumber(L"RotateSeconds", g_rotateSeconds);
+                if (g_rotating) SetTimer(g_hwnd, TIMER_ROTATE, g_rotateSeconds * 1000, nullptr);
+                UpdateWidget();
+            }
+            break;
+        }
+        case ID_RING_GAP: {
+            NumberOption n{L"Ring spacing", L"Gap (0-128 DIP). Leave blank for taskbar spacing.", g_ringGap, 0, 128, true};
+            if (EditNumber(n)) {
+                g_ringGap = n.value;
+                SaveNumber(L"RingGap", (DWORD)g_ringGap);
+                widget::SetRingLayout(g_ringSize, g_ringGap);
+            }
+            break;
+        }
         case ID_LEFT_OFFSET:
             DialogBoxW(g_inst, L"LEFT_OFFSET", g_hwnd, OffsetDialog);
             break;
@@ -819,20 +1026,61 @@ void ShowMenu() {
             SaveBoolSetting(L"LeftTaskbarSpace", g_leftSpace);
             widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
             break;
+        case ID_THEME_CLASSIC: case ID_THEME_RING: case ID_THEME_COLOR: {
+            DWORD value = cmd - ID_THEME_CLASSIC;
+            g_theme = (TaskbarTheme)value;
+            widget::SetStacked(g_theme != TaskbarTheme::Ring && g_stacked);
+            RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"TaskbarTheme", REG_DWORD, &value, sizeof(value));
+            widget::SetRingLayout(g_theme == TaskbarTheme::Ring ? g_ringSize : 0, g_ringGap);
+            UpdateWidget();
+            break;
+        }
         case ID_STACKED: SetStacked(!g_stacked); break;
         case ID_MODE_WIDGET: SetMode(true); break;
         case ID_MODE_TRAY: SetMode(false); break;
-        case ID_SUPPORT: ShellExecuteW(nullptr, L"open", L"https://github.com/sponsors/krisgfx9", nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_SUPPORT: ShellExecuteW(nullptr, L"open", L"https://github.com/ssigpoy/Wireless-Device-Battery-Monitor-Multi-language-ver-", nullptr, nullptr, SW_SHOWNORMAL); break;
         case ID_REPORT: report::Show(g_inst, g_hwnd); break;
         case ID_EXIT: DestroyWindow(g_hwnd); break;
         default:
-            if (cmd >= ID_LANG_FIRST && cmd < ID_LANG_FIRST + languages.size()) {
+            if (cmd >= ID_RING_SCALE && cmd < ID_RING_SCALE + ARRAYSIZE(kRingSizes)) {
+                g_ringSize = kRingSizes[cmd - ID_RING_SCALE];
+                RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"RingSize", REG_DWORD, &g_ringSize, sizeof(g_ringSize));
+                widget::SetRingLayout(g_ringSize, g_ringGap);
+            } else if (cmd >= ID_LANG_FIRST && cmd < ID_LANG_FIRST + languages.size()) {
                 SetLanguage(languages[cmd - ID_LANG_FIRST].code);
             } else if (cmd >= ID_MONITOR_FIRST && cmd < ID_MONITOR_FIRST + monitors.size()) {
                 SetWidgetMonitor(monitors[cmd - ID_MONITOR_FIRST].id);
             } else if (cmd >= ID_DEVICE_FIRST && cmd < ID_DEVICE_FIRST + keys.size() * DEV_STRIDE) {
                 std::wstring key = keys[(cmd - ID_DEVICE_FIRST) / DEV_STRIDE];
-                switch ((cmd - ID_DEVICE_FIRST) % DEV_STRIDE) {
+                UINT action = (cmd - ID_DEVICE_FIRST) % DEV_STRIDE;
+                if ((action >= DEV_ICON && action < DEV_ICON + ARRAYSIZE(kIconNames)) ||
+                    (action >= DEV_COLOR && action < DEV_COLOR + ARRAYSIZE(kColorNames))) {
+                    auto& style = StyleFor(key);
+                    if (action >= DEV_COLOR) style.color = action - DEV_COLOR;
+                    else style.icon = action - DEV_ICON;
+                    DWORD data = style.icon | (style.color << 16);
+                    RegSetKeyValueW(HKEY_CURRENT_USER, kStyleKey, key.c_str(), REG_DWORD, &data, sizeof(data));
+                    auto entry = g_entries.find(key);
+                    if (entry != g_entries.end()) ApplyEntry(entry->second);
+                    UpdateWidget();
+                    break;
+                }
+                switch (action) {
+                    case DEV_THRESHOLD: {
+                        auto& style = StyleFor(key);
+                        NumberOption n{L"Show below battery level...", L"Show below (%) 1-100. Leave blank to always show.",
+                                       style.below ? (int)style.below : -1, 1, 100, true};
+                        if (EditNumber(n)) {
+                            style.below = n.value < 0 ? 0 : n.value;
+                            RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery\\Thresholds", key.c_str(),
+                                            REG_DWORD, &style.below, sizeof(style.below));
+                            auto entry = g_entries.find(key);
+                            if (entry != g_entries.end()) ApplyEntry(entry->second);
+                            UpdatePlaceholder();
+                            UpdateWidget();
+                        }
+                        break;
+                    }
                     case DEV_TOGGLE: ToggleHidden(key); break;
                     case DEV_LEFT:   MoveEntry(key, -1); break;
                     case DEV_RIGHT:  MoveEntry(key, +1); break;
@@ -963,6 +1211,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         case WM_TIMER:
             if (wp == TIMER_DEBOUNCE) { KillTimer(h, TIMER_DEBOUNCE); SetEvent(g_refreshEvt); }
+            if (wp == TIMER_ROTATE && g_rotating) UpdateWidget(true);
             if (wp == TIMER_WIDGET) Reconcile();
             return 0;
         case WM_SETTINGCHANGE:
@@ -972,6 +1221,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_DESTROY:
+            KillTimer(h, TIMER_ROTATE);
             KillTimer(h, TIMER_WIDGET);
             widget::Destroy();
             SetEvent(g_stopEvt);
@@ -1105,7 +1355,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_wantWidget = LoadWidgetMode();
     g_hideLastKnown = LoadHideLastKnown();
     g_widgetBackground = LoadWidgetBackground();
-    g_brandColors = LoadBrandColors();
     DWORD offsetSize = sizeof(g_leftOffset);
     RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"LeftOffsetPixels", RRF_RT_REG_DWORD, nullptr, &g_leftOffset, &offsetSize);
     if (g_leftOffset > 65535) g_leftOffset = 0;
@@ -1117,8 +1366,34 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_pauseFullscreen = LoadBoolSetting(L"PauseFullscreen", false);
     g_leftSpace = LoadBoolSetting(L"LeftTaskbarSpace", false);
     widget::SetLeftPosition(g_leftSpace, (int)g_leftOffset);
+    DWORD mode = 0, bytes = sizeof(mode);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"DeviceDisplay", RRF_RT_REG_DWORD, nullptr, &mode, &bytes) == ERROR_SUCCESS && mode <= 2)
+        g_deviceDisplay = (DeviceDisplay)mode;
+    auto readOptionalLimit = [](const wchar_t* key, DWORD maximum) {
+        DWORD value = 0, size = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, key, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
+            value >= 1 && value <= maximum) return (int)value;
+        return -1;
+    };
+    g_lowestThreshold = readOptionalLimit(L"LowestThreshold", 100);
+    g_lowestLimit = readOptionalLimit(L"LowestLimit", 999);
+    DWORD seconds = 0;
+    bytes = sizeof(seconds);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"RotateSeconds", RRF_RT_REG_DWORD, nullptr, &seconds, &bytes) == ERROR_SUCCESS && seconds >= 1 && seconds <= 300)
+        g_rotateSeconds = seconds;
+    DWORD theme = 0, size = sizeof(theme);
+    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"TaskbarTheme", RRF_RT_REG_DWORD, nullptr, &theme, &size);
+    if (theme <= (DWORD)TaskbarTheme::Color) g_theme = (TaskbarTheme)theme;
+    DWORD scale = 0;
+    size = sizeof(scale);
+    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"RingSize", RRF_RT_REG_DWORD, nullptr, &scale, &size);
+    DWORD gap = 0, gapSize = sizeof(gap);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"RingGap", RRF_RT_REG_DWORD, nullptr, &gap, &gapSize) == ERROR_SUCCESS && gap <= 128)
+        g_ringGap = (int)gap;
+    for (DWORD preset : kRingSizes) if (scale == preset) g_ringSize = preset;
+    widget::SetRingLayout(g_theme == TaskbarTheme::Ring ? g_ringSize : 0, g_ringGap);
     g_stacked = LoadStacked();
-    widget::SetStacked(g_stacked);
+    widget::SetStacked(g_theme != TaskbarTheme::Ring && g_stacked);
     widget::SetBackground(g_widgetBackground);  // remembered by the widget across re-creation
     i18n::Init();
     g_widgetMonitor = LoadWidgetMonitor();

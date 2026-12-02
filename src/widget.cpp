@@ -7,6 +7,7 @@
 #include <uiautomation.h>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 
 namespace {
 
@@ -233,6 +234,7 @@ void ApplyTipTheme() {
 
 wchar_t Glyph(DeviceKind k, bool bluetooth) {
     switch (k) {
+        case DeviceKind::Speaker: return 0xE7F5;  // Speakers
         case DeviceKind::Microphone: return 0xE720;  // Microphone
         case DeviceKind::Headset:  return 0xE7F6;  // Headphone
         case DeviceKind::Mouse:    return 0xE962;  // Mouse
@@ -399,6 +401,227 @@ struct Piece {
     int px = INT_MIN, py = 0;  // fixed top-left position (stacked and vertical layouts); INT_MIN = flow left to right
 };
 
+// OUDUO ring layout adapted from TETice, commit f443cba (GPL-3.0).
+static int g_ringScale = 0;
+static int g_ringGap = -1;  // -1 follows the 44-DIP taskbar app button pitch
+constexpr double kPi = 3.141592653589793;
+constexpr double kMinBottomGap = kPi / 9, kMaxBottomGap = 5 * kPi / 18;  // 底部缺口的半角范围。
+
+// 电量沿读数缺口两端之间的圆弧填充，充电时跳过顶部的闪电缺口。
+Mask RingMask(int size, int percent, double bottomGap, double topGap, double halfStroke) {
+    const double center = (size - 1) / 2.0;
+    const double radius = center - halfStroke;
+    Mask mask{ size, size, std::vector<BYTE>((size_t)size * size) };
+    auto drawArc = [&](double start, double end) {
+        const double startX = radius * std::cos(start), startY = radius * std::sin(start);
+        const double endX = radius * std::cos(end), endY = radius * std::sin(end);
+        auto distanceToArc = [&](double dx, double dy) {
+            double angle = std::atan2(dy, dx);
+            if (angle < start) angle += 2 * kPi;
+            // 超出角度范围时使用最近端点的距离，自然形成圆头。
+            if (angle < start || angle > end)
+                return std::min(std::hypot(dx - startX, dy - startY), std::hypot(dx - endX, dy - endY));
+            return std::abs(std::hypot(dx, dy) - radius);
+        };
+        constexpr double pixelCorner = 0.71;  // 像素中心到角点的距离
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++) {
+                double dx = x - center, dy = y - center;
+                if (std::abs(std::hypot(dx, dy) - radius) > halfStroke + pixelCorner) continue;
+                double distance = distanceToArc(dx, dy);
+                if (distance > halfStroke + pixelCorner) continue;
+                BYTE coverage = 255;
+                // 只沿弧线边缘做 4×4 采样，减少小尺寸圆弧和端点上的锯齿。
+                if (distance > halfStroke - pixelCorner) {
+                    int covered = 0;
+                    for (double oy : { -0.375, -0.125, 0.125, 0.375 })
+                        for (double ox : { -0.375, -0.125, 0.125, 0.375 })
+                            covered += distanceToArc(dx + ox, dy + oy) <= halfStroke;
+                    coverage = (BYTE)(covered * 255 / 16);
+                }
+                mask.a[y * size + x] = std::max(mask.a[y * size + x], coverage);
+            }
+    };
+    const double start = kPi / 2 + bottomGap;
+    const double top = 3 * kPi / 2;
+    const double sideSweep = top - topGap - start;
+    const double sweep = 2 * sideSweep * percent / 100;
+    if (topGap > 0 && sweep > sideSweep) {
+        drawArc(start, top - topGap);
+        drawArc(top + topGap, top + topGap + sweep - sideSweep);
+    } else {
+        drawArc(start, start + sweep);
+    }
+    return mask;
+}
+
+// 在任务栏的小尺寸下绘制实心闪电，用子像素采样保留斜边的形状。
+Mask ChargingBoltMask(int height) {
+    const POINT outline[] = { {5, 0}, {0, 5}, {3, 5}, {2, 9}, {7, 3}, {4, 3} };
+    const int width = MulDiv(height, 7, 9);
+    Mask mask{ width, height, std::vector<BYTE>((size_t)width * height) };
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) {
+            int covered = 0;
+            for (double dy : { 0.25, 0.75 })
+                for (double dx : { 0.25, 0.75 }) {
+                    double sx = (x + dx) * 7 / width, sy = (y + dy) * 9 / height;
+                    bool inside = false;
+                    for (size_t i = 0, j = ARRAYSIZE(outline) - 1; i < ARRAYSIZE(outline); j = i++) {
+                        const auto& a = outline[i];
+                        const auto& b = outline[j];
+                        if ((a.y > sy) != (b.y > sy) && sx < a.x + (b.x - a.x) * (sy - a.y) / (b.y - a.y))
+                            inside = !inside;
+                    }
+                    covered += inside;
+                }
+            mask.a[y * width + x] = (BYTE)(covered * 255 / 4);
+        }
+    return mask;
+}
+
+// 调整字形的半像素位置，让奇偶宽度不同的图标和数字也共用圆弧的中心线。
+Mask AlignRingMask(Mask mask, int ringWidth) {
+    if (mask.w == 0 || (ringWidth - mask.w) % 2 == 0) return mask;
+    Mask aligned{ mask.w + 1, mask.h, std::vector<BYTE>((size_t)(mask.w + 1) * mask.h) };
+    for (int y = 0; y < mask.h; y++) {
+        const BYTE* src = mask.a.data() + y * mask.w;
+        BYTE* dst = aligned.a.data() + y * aligned.w;
+        dst[0] = (BYTE)((src[0] + 1) / 2);
+        for (int x = 1; x < mask.w; x++) dst[x] = (BYTE)((src[x - 1] + src[x] + 1) / 2);
+        dst[mask.w] = (BYTE)((src[mask.w - 1] + 1) / 2);
+    }
+    return aligned;
+}
+
+// 缩小字形蒙版以适配圈内空间，保留原有的灰度边缘。
+Mask ScaleRingMask(Mask mask, int width, int height) {
+    if (width == mask.w && height == mask.h) return mask;
+    Mask scaled{ width, height, std::vector<BYTE>((size_t)width * height) };
+    for (int y = 0; y < height; y++) {
+        double sy = (y + 0.5) * mask.h / height - 0.5;
+        int top = (int)sy, bottom = std::min(top + 1, mask.h - 1);
+        for (int x = 0; x < width; x++) {
+            double sx = (x + 0.5) * mask.w / width - 0.5;
+            int left = (int)sx, right = std::min(left + 1, mask.w - 1);
+            double fx = sx - left, fy = sy - top;
+            double upper = mask.a[top * mask.w + left] * (1 - fx) + mask.a[top * mask.w + right] * fx;
+            double lower = mask.a[bottom * mask.w + left] * (1 - fx) + mask.a[bottom * mask.w + right] * fx;
+            scaled.a[y * width + x] = (BYTE)std::lround(upper * (1 - fy) + lower * fy);
+        }
+    }
+    return scaled;
+}
+
+// 设备图标放在圆心，电量读数嵌在底部缺口，充电时在顶部缺口显示闪电。
+std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& height) {
+    const Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
+    const Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
+    const Rgb green = g_light ? Rgb{ 0, 130, 65 } : Rgb{ 67, 215, 135 };
+    const int padding = Px(8), gap = g_ringGap >= 0 ? Px(g_ringGap) : std::max(Px(2), Px(44) - size);
+    const double center = (size - 1) / 2.0, halfStroke = size / 20.0, radius = center - halfStroke;
+    const double labelInset = halfStroke + Px(1) / 2.0;
+    int labelWidth = (int)std::floor(2 * (radius * std::sin(kMaxBottomGap) - labelInset)) + 1;
+    labelWidth -= (size - labelWidth) % 2;
+    const int iconSize = size * 5 / 12, padSize = size * 7 / 12;
+    const int textSize = std::max(Px(6), MulDiv(size, 7, 26));
+    HFONT icons = MakeFont(iconSize, FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
+    HFONT pad = MakeFont(padSize, FW_NORMAL, L"Segoe UI Emoji", L"Segoe UI Symbol");
+    HFONT text = MakeFont(textSize, FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
+    HFONT caption = MakeFont(MulDiv(size, 6, 26), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");
+    Mask bolt = ChargingBoltMask(std::max(Px(5), MulDiv(size, 5, 26)));
+    const double boltGap = std::asin((bolt.w / 2.0 + halfStroke + Px(1)) / radius);
+    const Mask chargingBolt = AlignRingMask(std::move(bolt), size);
+
+    std::vector<Piece> out;
+    int offset = padding;
+    for (const auto& it : g_items) {
+        int a = it.dim ? 120 : 255;
+        Rgb color = it.charging ? green : it.percent >= 0 && it.percent <= 20 ? red : fg;
+        BrandColor brand = AccentColor(it.accent, g_light);
+        Rgb iconColor = it.accent == Accent::None ? fg : Rgb{ brand.r, brand.g, brand.b };
+        bool hasPercent = it.percent >= 0;
+        std::wstring t = !it.text.empty() ? it.text : hasPercent ? std::to_wstring(it.percent) : L"?";
+        Mask label = RenderMask(t, text, g_light);
+        // 仅在三位数超出最大缺口时压缩读数宽度，完整的文字状态继续显示在圆弧下方。
+        if (it.text.empty() && label.w > labelWidth) {
+            int labelHeight = label.h;
+            label = ScaleRingMask(std::move(label), labelWidth, labelHeight);
+        }
+        label = AlignRingMask(std::move(label), size);
+        bool fitsGap = label.w <= labelWidth;
+        // 缺口只比数字略宽，圆弧端点与数字高度的中点对齐。
+        double bottomGap = fitsGap ? std::max(kMinBottomGap, std::asin(((label.w - 1) / 2.0 + labelInset) / radius)) : kMaxBottomGap;
+        double endY = center + radius * std::cos(bottomGap);
+        int labelY = fitsGap ? (int)std::lround(endY - (label.h - 1) / 2.0) : (int)std::ceil(endY + halfStroke + 0.5);
+        int slotW = std::max(size, label.w);
+        int slotX = g_vertical ? (barW - slotW) / 2 : offset;
+        int x = slotX + (slotW - size) / 2;
+
+        double topGap = it.charging ? boltGap : 0;
+        int topY = it.charging ? (int)std::lround(center - radius * std::cos(boltGap) - (chargingBolt.h - 1) / 2.0) : 0;
+        int top = std::min(0, topY);
+        int blockH = std::max(size, labelY + label.h) - top;
+        int y = (g_vertical ? offset : (barH - blockH) / 2) - top;
+
+        // 充电优先显示绿色。进度为零或充电时暂缺读数，只给轨道着色。
+        Piece background{ RingMask(size, 100, bottomGap, topGap, halfStroke), it.percent == 0 || (!hasPercent && it.charging) ? color : fg, a / 4, 0 };
+        background.px = x;
+        background.py = y;
+        out.push_back(std::move(background));
+        if (it.percent > 0) {
+            Piece fill{ RingMask(size, std::min(it.percent, 100), bottomGap, topGap, halfStroke), color, a, 0 };
+            fill.px = x;
+            fill.py = y;
+            out.push_back(std::move(fill));
+        }
+        bool gamepad = it.kind == DeviceKind::Gamepad;
+        std::wstring symbol = gamepad ? L"\U0001F3AE" : std::wstring(1, Glyph(it.kind, it.bluetooth));
+        Mask device = RenderMask(symbol, gamepad ? pad : icons, g_light);
+        int contentTop = (it.charging ? topY + chargingBolt.h : (int)std::ceil(2 * halfStroke)) + Px(1);
+        // 以圆心为基准，取上下可用空间中的较小值，保证图标缩放后仍居中。
+        int deviceRoom = std::max(1, std::min(size - 2 * contentTop, 2 * (labelY - Px(1)) - size));
+        double deviceDiagonal = std::hypot(device.w, device.h);
+        double innerDiameter = 2 * (radius - halfStroke - 0.5);
+        if (device.h > deviceRoom || deviceDiagonal > innerDiameter) {
+            double scale = std::min(deviceRoom / (double)device.h, innerDiameter / deviceDiagonal);
+            int deviceWidth = std::max(1, (int)std::floor(device.w * scale));
+            int deviceHeight = std::max(1, (int)std::floor(device.h * scale));
+            device = ScaleRingMask(std::move(device), deviceWidth, deviceHeight);
+        }
+        Piece icon{ AlignRingMask(std::move(device), size), iconColor, a, 0 };
+        icon.px = x + (size - icon.m.w) / 2;
+        icon.py = y + (size - icon.m.h) / 2;
+        int glyph = (int)out.size();
+        out.push_back(std::move(icon));
+        if (it.charging) {
+            Piece marker{ chargingBolt, green, a, 0 };
+            marker.px = x + (size - marker.m.w) / 2;
+            marker.py = y + topY;
+            out.push_back(std::move(marker));
+        }
+        Piece value{ std::move(label), fg, a, 0 };
+        value.px = x + (size - value.m.w) / 2;
+        value.py = y + labelY;
+        out.push_back(std::move(value));
+        if (!it.label.empty()) {
+            Piece c{ RenderMask(it.label, caption, g_light), fg, a, 0 };
+            c.anchor = glyph;
+            c.bx = out[glyph].m.w - c.m.w + Px(2);
+            c.by = std::min(out[glyph].m.h + Px(1), y + labelY - out[glyph].py - Px(1)) - c.m.h;
+            out.push_back(std::move(c));
+        }
+        offset += (g_vertical ? blockH : slotW) + gap;
+    }
+    DeleteObject(icons);
+    DeleteObject(pad);
+    DeleteObject(text);
+    DeleteObject(caption);
+    width = g_vertical ? barW : offset - gap + padding;
+    height = g_vertical ? offset - gap + padding : barH;
+    return out;
+}
+
 // Three arrangements of the same pieces:
 //  * normal: "[icon] 30%  [icon] 93%" in one row (unchanged default)
 //  * stacked (menu option, from PR #525): each device's icon above its percentage, to save width;
@@ -406,11 +629,17 @@ struct Piece {
 //  * vertical (left / right taskbar, from PR #321): one device per row block, stacked top to bottom
 // `width` and `height` return the strip's size; in the vertical layout the width is the bar's.
 std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
+    if (g_ringScale && !g_items.empty()) {
+        int preferred = MulDiv(Px(26), g_ringScale, 100);
+        int size = std::min(preferred, (g_vertical ? barW : barH) - Px(4));
+        if (size >= std::min(preferred, Px(20))) return LayoutRings(barW, barH, size, width, height);
+    }
     Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
     Rgb charge = g_light ? Rgb{ 0, 125, 52 } : Rgb{ 67, 220, 116 };
     HFONT icons = MakeFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT text = MakeFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
+    bool compact = g_stacked && !g_vertical;
+    HFONT text = MakeFont(Px(compact ? 12 : 13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(compact ? 11 : 12));
     HFONT caption = MakeFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
 
     std::vector<Piece> out;
@@ -455,13 +684,14 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     DeleteObject(caption);
 
     height = barH;
-    const int rowGap = Px(2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
+    const int rowGap = Px(compact ? 3 : 2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
     int iconH = 0, textH = 0;
     for (const Slot& s : slots) {
         iconH = std::max(iconH, out[s.icon].m.h);
         textH = std::max(textH, out[s.label].m.h);
     }
-    bool stacked = !g_vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
+    int underLabel = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return out[s.label].barPct >= 0; }) ? barRoom : 0;
+    bool stacked = !g_vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + underLabel + Px(6);
     if (g_vertical && !slots.empty()) {
         // One block per device, centred in the bar's width: icon, then the percentage (and bolt) under it.
         width = barW;
@@ -486,14 +716,14 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     }
     if (stacked) {
         // Icon on top (bolt to its right), percentage centred under it; the pair centred in the bar's height.
-        int top = (barH - (iconH + rowGap + textH + barRoom)) / 2;
+        int top = (barH - (iconH + rowGap + textH + underLabel)) / 2;
         int x = Px(8);
         for (const Slot& s : slots) {
             Piece& ic = out[s.icon];
             Piece& lb = out[s.label];
             int boltW = s.bolt >= 0 ? Px(2) + out[s.bolt].m.w : 0;
-            int slotW = std::max(ic.m.w + boltW, lb.m.w);
-            ic.px = x + (slotW - ic.m.w - boltW) / 2;
+            int slotW = std::max(ic.m.w + 2 * boltW, lb.m.w);
+            ic.px = x + (slotW - ic.m.w) / 2;
             ic.py = top + (iconH - ic.m.h) / 2;
             if (s.bolt >= 0) {
                 out[s.bolt].px = ic.px + ic.m.w + Px(2);
@@ -924,6 +1154,13 @@ void SetBackground(bool on) {
 void SetLeftPosition(bool on, int offset) {
     g_fixedLeft = on;
     g_leftOffset = offset;
+    if (g_wnd) Reposition();
+}
+
+void SetRingLayout(int scale, int gap) {
+    g_ringScale = scale;
+    g_ringGap = gap;
+    PaintAll();
     if (g_wnd) Reposition();
 }
 
