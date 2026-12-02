@@ -32,7 +32,7 @@ struct ReceiverSet {
     }
 };
 
-DWORD install(ReceiverSet& rx) {
+DWORD install(ReceiverSet& rx, decltype(&DiInstallDevice) installDevice) {
     SP_DEVINSTALL_PARAMS_W params{sizeof(params)};
     if (!SetupDiGetDeviceInstallParamsW(rx.set, &rx.dev, &params)) return GetLastError();
     wchar_t windows[MAX_PATH]{};
@@ -65,7 +65,7 @@ DWORD install(ReceiverSet& rx) {
         } else if (err == ERROR_SUCCESS && (type != REG_MULTI_SZ || len <= sizeof(wchar_t))) err = ERROR_INVALID_DATA;
         if (err != ERROR_SUCCESS) { RegCloseKey(key); return err; }
         BOOL reboot = FALSE;
-        if (!DiInstallDevice(nullptr, rx.set, &rx.dev, &driver, 0, &reboot)) {
+        if (!installDevice(nullptr, rx.set, &rx.dev, &driver, 0, &reboot)) {
             DWORD failure = GetLastError();
             if (addGuid) RegDeleteValueW(key, L"DeviceInterfaceGUIDs");
             RegCloseKey(key);
@@ -144,7 +144,15 @@ bool NeedsBinding() {
 
 DWORD BindReceiver() {
     ReceiverSet rx;
-    while (rx.next()) if (rx.missing()) return install(rx);
+    while (rx.next()) {
+        if (!rx.missing()) continue;
+        HMODULE module = LoadLibraryExW(L"newdev.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return GetLastError();
+        auto installDevice = reinterpret_cast<decltype(&DiInstallDevice)>(GetProcAddress(module, "DiInstallDevice"));
+        DWORD status = installDevice ? install(rx, installDevice) : ERROR_PROC_NOT_FOUND;
+        FreeLibrary(module);
+        return status;
+    }
     return ERROR_NOT_FOUND;
 }
 
