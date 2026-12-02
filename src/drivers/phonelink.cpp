@@ -99,6 +99,7 @@ void PollPhoneLink(PollContext& ctx) {
     DeviceStatus s;
     s.key = L"phonelink";
     s.name = speak.substr(0, speak.size() - suffix.size());
+    s.iconKey = L"phonelink:" + s.name;  // 换用另一台手机后，按当前手机名查找图标设置。
     s.via = L"Phone Link";
     s.kind = DeviceKind::Phone;
     s.percent = pct;

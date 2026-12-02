@@ -9,6 +9,8 @@
 #include "devices.h"
 
 struct WidgetItem {
+    std::wstring key;        // 点击该设备后传给设备菜单
+    std::wstring iconId;     // 内置图标编号，空值使用原设备图标
     DeviceKind kind = DeviceKind::Other;
     int  percent  = -1;     // -1 = unknown
     std::wstring text;      // shown instead of the percentage when set (coarse levels like "Low")
@@ -21,7 +23,7 @@ struct WidgetItem {
 };
 
 namespace widget {
-// Creates the widget on the primary taskbar. Clicks are reported by posting `clickMsg` to `notifyWnd`.
+// 创建设备电量条。点击设备时同步发送设备键，其他点击沿用普通菜单消息。
 bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme);
 void Destroy();
 bool Alive();

@@ -1,10 +1,12 @@
 #include "widget.h"
+#include "device_icons.h"
 #include "refresh_intervals.h"
 
 #include "i18n.h"
 
 #include <commctrl.h>
 #include <uiautomation.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -21,6 +23,7 @@ bool g_batteryRing; // 用圆环、设备图标和数字显示电量
 int g_ouduoScale = 100;
 bool g_vertical;    // the primary taskbar is docked left or right: one block per device, stacked (PR #321)
 std::vector<WidgetItem> g_items;
+std::vector<RECT> g_hitAreas;
 std::wstring g_tipText;
 RECT g_lastTray{}, g_lastBar{}, g_lastWidgets{};
 int g_lastW = -1, g_lastDpi = 0, g_lastLeft = -1;
@@ -36,6 +39,7 @@ struct Mirror {
     SIZE size{};
     int dpi = 0;
     int lastLeft = INT_MIN;  // client x it was last placed at; INT_MIN = not placed (hidden)
+    std::vector<RECT> hitAreas;
 };
 std::vector<Mirror> g_mirrors;
 // Which taskbars show the strip: "all", "main", or one monitor's id (MonitorId), e.g. only monitor 3.
@@ -267,10 +271,7 @@ HFONT MakeFont(int px, int weight, const wchar_t* face, const wchar_t* fallback,
 }
 
 // Grayscale coverage mask of a string, cropped to its ink bounds.
-struct Mask {
-    int w = 0, h = 0;
-    std::vector<BYTE> a;
-};
+using device_icons::Mask;
 
 Mask RenderMask(const std::wstring& s, HFONT font, bool darkOnLight) {
     Mask m;
@@ -428,6 +429,7 @@ struct Piece {
     Mask halo;        // glow drawn behind the glyph (branded devices)
     int haloR = 0, haloAlpha = 0;
     int px = INT_MIN, py = 0;  // fixed top-left position (stacked and vertical layouts); INT_MIN = flow left to right
+    int device = -1;  // 此画块所属的设备，提示或装饰保持 -1
 };
 
 constexpr double kPi = 3.141592653589793;
@@ -588,7 +590,9 @@ std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int&
 
     std::vector<Piece> out;
     int offset = padding;
-    for (const auto& it : g_items) {
+    for (size_t i = 0; i < g_items.size(); i++) {
+        const auto& it = g_items[i];
+        size_t first = out.size();
         int a = it.dim ? 120 : 255;
         Rgb color = it.charging ? green : it.percent >= 0 && it.percent <= 20 ? red : fg;
         BrandColor brand = AccentColor(it.accent, g_light);
@@ -630,7 +634,8 @@ std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int&
         }
         bool gamepad = it.kind == DeviceKind::Gamepad;
         std::wstring symbol = gamepad ? L"\U0001F3AE" : std::wstring(1, Glyph(it.kind, it.bluetooth));
-        Mask device = RenderMask(symbol, gamepad ? pad : icons, g_light);
+        Mask device = device_icons::Render(it.iconId, padSize, padSize);
+        if (!device.w) device = RenderMask(symbol, gamepad ? pad : icons, g_light);
         int contentTop = (it.charging ? topY + chargingBolt.h : (int)std::ceil(2 * halfStroke)) + Px(1);
         // 以圆心为基准，取上下可用空间中的较小值，保证图标缩放后仍居中。
         int deviceRoom = std::max(1, std::min(size - 2 * contentTop, 2 * (labelY - Px(1)) - size));
@@ -664,6 +669,7 @@ std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int&
             c.by = std::min(out[glyph].m.h + Px(1), y + labelY - out[glyph].py - Px(1)) - c.m.h;
             out.push_back(std::move(c));
         }
+        for (size_t j = first; j < out.size(); j++) out[j].device = static_cast<int>(i);
         offset += (vertical ? blockH : slotW) + gap;
     }
     DeleteObject(icons);
@@ -708,7 +714,9 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
         bool branded = it.accent != Accent::None;
         BrandColor bc = AccentColor(it.accent, g_light);
         Rgb accent{ bc.r, bc.g, bc.b };
-        Piece icon{ RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light), branded ? accent : fg, a, Px(5) };
+        Mask device = device_icons::Render(it.iconId, Px(16), Px(16));
+        if (!device.w) device = RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light);
+        Piece icon{ std::move(device), branded ? accent : fg, a, Px(5) };
         if (branded && !it.dim) {
             icon.haloR = Px(3);
             icon.halo = Halo(icon.m, icon.haloR);
@@ -731,6 +739,7 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
             c.by = out[glyph].m.h - c.m.h + Px(3);
             out.push_back(c);
         }
+        for (size_t j = glyph; j < out.size(); j++) out[j].device = static_cast<int>(i);
     }
     DeleteObject(icons);
     DeleteObject(bolt);
@@ -796,9 +805,10 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
 }
 
 // Draws the strip for one window: the primary one or a mirror on a secondary taskbar.
-void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
-    RECT bar;
-    GetClientRect(taskbar, &bar);
+void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size, std::vector<RECT>& hitAreas) {
+    hitAreas.clear();
+    RECT bar{};
+    if (!GetClientRect(taskbar, &bar)) return;
     int barW = bar.right - bar.left, barH = bar.bottom - bar.top;
     // 爱国模式按当前任务栏方向摆放图标，副屏横条不会继承主屏的竖向布局。
     bool vertical = g_patrioticMode ? barH > barW : g_vertical;
@@ -890,6 +900,7 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
 
     int x = Px(8);
     std::vector<int> xs(pieces.size()), ys(pieces.size());
+    hitAreas.resize(g_items.size());
     for (size_t i = 0; i < pieces.size(); i++) {
         const Piece& p = pieces[i];
         if (p.anchor < 0) {
@@ -917,7 +928,15 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
                     if (ox || oy) cv.Draw(p.m, xs[i] + ox, ys[i] + oy, barColor, 255);
         }
         cv.Draw(p.m, xs[i], ys[i], p.color, p.alpha);
+        if (p.device >= 0) {
+            RECT bounds{ xs[i], ys[i], xs[i] + p.m.w, ys[i] + p.m.h };
+            RECT& hit = hitAreas[p.device];
+            UnionRect(&hit, &hit, &bounds);
+        }
     }
+    // 整个条带已有最低透明度，点击区这里只需要裁剪到窗口内。
+    RECT window{ 0, 0, W, H };
+    for (RECT& hit : hitAreas) IntersectRect(&hit, &hit, &window);
 
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
@@ -931,7 +950,7 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
     SIZE sz{ W, H };
     POINT src{ 0, 0 };
     BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-    UpdateLayeredWindow(wnd, screen, nullptr, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+    if (!UpdateLayeredWindow(wnd, screen, nullptr, &sz, mem, &src, 0, &bf, ULW_ALPHA)) hitAreas.clear();
     SelectObject(mem, ob);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -940,14 +959,14 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
 
 void Paint() {
     if (!g_wnd) return;
-    PaintStrip(g_wnd, g_taskbar, g_hover, g_size);
+    PaintStrip(g_wnd, g_taskbar, g_hover, g_size, g_hitAreas);
     g_lastW = -1;  // force a re-position with the new size
 }
 
 void PaintMirror(Mirror& m) {
     g_dpiBar = m.bar;
     m.dpi = Dpi();
-    PaintStrip(m.wnd, m.bar, m.hover, m.size);
+    PaintStrip(m.wnd, m.bar, m.hover, m.size, m.hitAreas);
     g_dpiBar = nullptr;
     m.lastLeft = INT_MIN;  // force a re-position with the new size
 }
@@ -1142,6 +1161,15 @@ void SetHover(HWND h, bool on) {
         }
 }
 
+// 用点击所在窗口的绘制坐标找到设备，返回键给主菜单，避免设备排序后选错项。
+const wchar_t* DeviceAt(HWND wnd, POINT point) {
+    auto mirror = std::find_if(g_mirrors.begin(), g_mirrors.end(), [wnd](const Mirror& m) { return m.wnd == wnd; });
+    const auto& areas = mirror != g_mirrors.end() ? mirror->hitAreas : g_hitAreas;
+    for (size_t i = 0; i < areas.size(); ++i)
+        if (PtInRect(&areas[i], point)) return g_items[i].key.c_str();
+    return nullptr;
+}
+
 LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_MOUSEMOVE: {
@@ -1154,6 +1182,11 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetHover(h, false);
             return 0;
         case WM_LBUTTONUP:
+            if (const wchar_t* key = DeviceAt(h, { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) })) {
+                SendMessageW(g_notify, g_clickMsg, 0, reinterpret_cast<LPARAM>(key));
+                return 0;
+            }
+            [[fallthrough]];
         case WM_RBUTTONUP:
             PostMessageW(g_notify, g_clickMsg, 0, 0);
             return 0;

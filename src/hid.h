@@ -85,6 +85,10 @@ private:
 };
 
 std::wstring HidProduct(const HidColl& c);
+#ifdef _WIN32
+// 读取已配对经典蓝牙节点中的设备地址，供跨电脑匹配配置。
+std::wstring BluetoothProfileId(const wchar_t* instance);
+#endif
 std::wstring Hex4(USHORT v);
 int Clamp100(int v);
 int MapTo100(int v, int lo, int hi);  // linear map lo..hi -> 0..100, clamped

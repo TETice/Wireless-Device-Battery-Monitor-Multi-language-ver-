@@ -173,6 +173,7 @@ void PollBluetooth(PollContext& ctx) {
 
     struct Found { int pct; std::wstring name; bool connected; };
     std::map<std::wstring, std::wstring> containerName;  // container id -> name of the main BT device node
+    std::map<std::wstring, std::wstring> profileIds;  // 蓝牙容器 -> 可跨电脑匹配的硬件标识
     std::map<std::wstring, UINT32> containerCod;         // container id -> class of device
     std::map<std::wstring, std::wstring> containerCat;   // container id -> device container category
     std::map<std::wstring, bool> containerConn;          // container id -> main BT device node connected
@@ -194,6 +195,8 @@ void PollBluetooth(PollContext& ctx) {
         std::wstring name = StrProp(di, &dd, DEVPKEY_Device_FriendlyName);
         if (name.empty()) name = StrProp(di, &dd, DEVPKEY_Device_DeviceDesc);
         if (!wcsncmp(inst, L"BTHENUM\\DEV_", 12) || !wcsncmp(inst, L"BTHLE\\DEV_", 10)) {
+            std::wstring profileId = BluetoothProfileId(inst);
+            if (!profileId.empty()) profileIds[cid] = std::move(profileId);
             containerName[cid] = name;
             UINT32 cod = 0;
             if (SetupDiGetDevicePropertyW(di, &dd, &kClassOfDevice, &t, (PBYTE)&cod, sizeof(cod), nullptr, 0) && t == DEVPROP_TYPE_UINT32)
@@ -241,6 +244,8 @@ void PollBluetooth(PollContext& ctx) {
         if (mc != containerConn.end() ? !mc->second : !f.connected) continue;
         DeviceStatus s;
         s.key = L"bt:" + cid;
+        auto id = profileIds.find(cid);
+        if (id != profileIds.end()) s.profileId = id->second;
         auto it = containerName.find(cid);
         s.name = (it != containerName.end() && !it->second.empty()) ? it->second : f.name;
         if (s.name.empty()) s.name = L"Bluetooth device";

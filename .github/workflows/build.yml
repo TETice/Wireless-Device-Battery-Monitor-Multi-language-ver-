@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 # Read-only by default: builds of pull requests cannot change the repository or releases.
 permissions:
@@ -26,7 +27,7 @@ jobs:
         shell: msys2 {0}
         run: make
 
-      - name: Test Rapoo protocol and driver
+      - name: Run regression tests
         shell: msys2 {0}
         run: make test
 
@@ -37,7 +38,14 @@ jobs:
       - name: Build installer and portable zip
         shell: pwsh
         run: |
-          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.0.0' }
+          # 非版本标签构建使用已编译程序的产品版本，便于识别下载的安装包。
+          $version = (Get-Item -LiteralPath ./WirelessBattery.exe).VersionInfo.ProductVersion
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+            if ($tagVersion -ne $version) {
+              throw "Release tag $tagVersion does not match executable version $version."
+            }
+          }
           ./installer/build-installer.ps1 -Version $version
 
       - name: Fetch HeadsetControl source (GPL corresponding source for the bundled binary)
@@ -50,11 +58,12 @@ jobs:
         with:
           name: WirelessBattery
           path: dist/*
+          if-no-files-found: error
 
   # Only this job can publish, and only for version tags pushed by the maintainer.
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

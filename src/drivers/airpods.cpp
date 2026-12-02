@@ -301,6 +301,8 @@ const DEVPROPKEY kIsConnected = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94, 0x53, 0x
 
 struct AppleDevice {
     std::wstring name;
+    std::wstring container;
+    std::wstring profileId;
     UINT16 pid = 0;          // Apple model id, from the "_VID&0001004C_PID&xxxx" service nodes
     bool connected = false;
     bool apple = false;
@@ -333,6 +335,7 @@ std::vector<AppleDevice> PairedAppleAudio() {
             if (p != std::wstring::npos) d.pid = (UINT16)wcstoul(id.c_str() + p + 5, nullptr, 16);
         }
         if (!wcsncmp(inst, L"BTHENUM\\DEV_", 12)) {
+            d.profileId = BluetoothProfileId(inst);
             wchar_t buf[256] = {};
             if (SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_FriendlyName, &t, (PBYTE)buf, sizeof(buf) - sizeof(wchar_t), nullptr, 0))
                 d.name = buf;
@@ -350,7 +353,10 @@ std::vector<AppleDevice> PairedAppleAudio() {
         // iPhones, iPads and Macs are not. Paired devices with a known 0x20xx PID are kept even when
         // Classic Bluetooth is disconnected so headsets charging on the desk can still report via BLE.
         bool appleAudio = d.apple && (d.pid & 0xFF00) == 0x2000;
-        if (appleAudio || (d.connected && looksApple && !d.pid)) out.push_back(d);
+        if (appleAudio || (d.connected && looksApple && !d.pid)) {
+            d.container = cid;
+            out.push_back(d);
+        }
     }
     std::sort(out.begin(), out.end(), [](const AppleDevice& a, const AppleDevice& b) {
         return a.connected > b.connected;
@@ -418,6 +424,8 @@ void PollAirPods(PollContext& ctx) {
         DeviceStatus s;
         s.name = d.name.empty() ? L"AirPods" : d.name;
         s.key = L"airpods:" + Hex4(d.pid) + L":" + s.name;
+        s.iconKey = L"airpods:container:" + d.container;
+        s.profileId = d.profileId;
         s.kind = DeviceKind::Headset;
         if (a.single) {
             s.percent = a.left;

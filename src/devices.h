@@ -19,6 +19,8 @@ struct DeviceStatus {
     int  millivolts = 0;       // battery voltage when reported (0 = unknown)
     int  graceSec   = 0;       // keep showing the last value this long if the device stops answering
     unsigned short vid = 0;    // USB / Bluetooth HID vendor id when known (picks the brand color)
+    std::wstring iconKey;      // 有独立硬件标识时，用于恢复用户选择的图标
+    std::wstring profileId;    // 可以跨电脑识别同一台设备的硬件标识
 };
 
 // Queries every supported device. Blocking (can take a second or two); call from a worker thread.

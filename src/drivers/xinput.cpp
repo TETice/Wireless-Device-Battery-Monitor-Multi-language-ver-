@@ -96,6 +96,14 @@ int PollWgi(PollContext& ctx, int& thirdParty) {
                         if (p && len) s.name.assign(p, len);
                         WindowsDeleteString(dn);
                     }
+                    // 控制器重连后枚举顺序可能变化，图标优先跟随 Windows 的设备标识。
+                    HSTRING id = nullptr;
+                    if (SUCCEEDED(raw2->get_NonRoamableId(&id)) && id) {
+                        UINT32 len = 0;
+                        const wchar_t* p = WindowsGetStringRawBuffer(id, &len);
+                        if (p && len) s.iconKey = L"xbox:device:" + std::wstring(p, len);
+                        WindowsDeleteString(id);
+                    }
                     Release(raw2);
                 }
                 // GIP reports a generic "Xbox One Game Controller" for third-party pads.

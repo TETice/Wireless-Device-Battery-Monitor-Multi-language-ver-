@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "device_config.h"
+#include "device_icons.h"
 #include "devices.h"
 #include "refresh_intervals.h"
 #include "i18n.h"
@@ -32,23 +34,26 @@ constexpr UINT_PTR TIMER_WIDGET = 2;
 intervals::Setting* const kIntervals[] = { &intervals::scan, &intervals::atk, &intervals::layout, &intervals::geometry };
 constexpr int LOW_BATTERY = 15;
 constexpr DWORD kMinOuduoScale = 75, kMaxOuduoScale = 150;
+constexpr int kMaxDeviceName = 64;
 constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
     ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_THEME_ORIGINAL, ID_THEME_OUDUO, ID_OUDUO_SCALE,
-    ID_PATRIOTIC_MODE,
+    ID_PATRIOTIC_MODE, ID_CHANGE_ICON, ID_RENAME_DEVICE, ID_EXPORT_DEVICES, ID_IMPORT_DEVICES,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
 };
-enum DeviceCmd : UINT { DEV_TOGGLE, DEV_LEFT, DEV_RIGHT, DEV_STRIDE = 4 };
+enum DeviceCmd : UINT { DEV_TOGGLE, DEV_LEFT, DEV_RIGHT, DEV_ICON, DEV_RENAME, DEV_STRIDE };
 
 const wchar_t* kAppName = L"Wireless Battery";
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t* kRunValue = L"WirelessBattery";
 
 const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
+const wchar_t* kDeviceIconsKey = L"Software\\WirelessBattery\\DeviceIcons";
+const wchar_t* kDeviceNamesKey = L"Software\\WirelessBattery\\DeviceNames";
 
 HINSTANCE g_inst;
 HWND g_hwnd;
@@ -77,10 +82,14 @@ struct TrayEntry {
     ULONGLONG lastSeen = 0;
     bool added = false;
     bool lowWarned = false;
+    std::wstring deviceIcon; // 当前设备保存的自定义图标编号
+    std::wstring customName; // 用户设置的显示名称，空时使用检测到的名称
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
     HICON icon = nullptr;
 };
 std::map<std::wstring, TrayEntry> g_entries;
+std::vector<device_config::Profile> g_importedDevices;
+bool g_retryDeviceImport = false;
 bool g_placeholder = false;
 HICON g_placeholderIcon = nullptr;
 
@@ -137,6 +146,43 @@ void SaveHidden() {
 }
 
 bool IsHidden(const std::wstring& key) { return g_hidden.count(key) != 0; }
+
+// 优先用驱动提供的独立设备标识，其他设备沿用电量列表的键。
+const std::wstring& DeviceSettingsKey(const DeviceStatus& device) {
+    return device.iconKey.empty() ? device.key : device.iconKey;
+}
+
+// 按设备读取当前 Windows 用户保存的显示设置，找不到时使用默认显示。
+std::wstring LoadDeviceSetting(const wchar_t* subkey, const std::wstring& key) {
+    wchar_t value[kMaxDeviceName + 1]{};
+    DWORD size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, subkey, key.c_str(), RRF_RT_REG_SZ, nullptr,
+                        value, &size) == ERROR_SUCCESS ? value : L"";
+}
+
+// 保存单台设备的显示设置，传入空值时删除已有设置以恢复默认。
+bool SaveDeviceSetting(const wchar_t* subkey, const std::wstring& key, const std::wstring& value) {
+    LSTATUS result = value.empty()
+        ? RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey, key.c_str())
+        : RegSetKeyValueW(HKEY_CURRENT_USER, subkey, key.c_str(), REG_SZ, value.c_str(),
+                          static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    return result == ERROR_SUCCESS || (value.empty() && result == ERROR_FILE_NOT_FOUND);
+}
+
+// 应用界面优先显示自定义名称，驱动上报的名称仍用于设备识别和诊断。
+const std::wstring& DisplayName(const TrayEntry& entry) {
+    return entry.customName.empty() ? entry.st.name : entry.customName;
+}
+
+// Win32 菜单把 & 当作快捷键标记，设备名中的 & 需要按原样显示。
+std::wstring DeviceMenuName(const TrayEntry& entry) {
+    std::wstring label;
+    for (wchar_t c : DisplayName(entry)) {
+        label += c;
+        if (c == L'&') label += c;
+    }
+    return label;
+}
 
 // The user's left-to-right order (device keys), stored as a REG_MULTI_SZ. Devices not in it follow
 // in the default order (by type, then name).
@@ -527,7 +573,7 @@ void ApplyEntry(TrayEntry& e) {
         e.icon = IconFor(shown, s.charging, dim, accent);
         e.iconSig = sig;
     }
-    std::wstring tip = s.name + L"\n" + StatusText(e);
+    std::wstring tip = DisplayName(e) + L"\n" + StatusText(e);
 
     const wchar_t* infoTitle = nullptr;
     std::wstring info;
@@ -535,7 +581,7 @@ void ApplyEntry(TrayEntry& e) {
     if (!s.charging && s.percent >= 0 && s.percent <= LOW_BATTERY && !e.lowWarned) {
         e.lowWarned = true;
         infoTitle = T(L"Low battery");
-        info = TF(L"{name} is at {percent}%", { { L"name", s.name }, { L"percent", std::to_wstring(s.percent) } });
+        info = TF(L"{name} is at {percent}%", { { L"name", DisplayName(e) }, { L"percent", std::to_wstring(s.percent) } });
     }
     TrayCall(e.added ? NIM_MODIFY : NIM_ADD, e.uid, e.icon, tip, infoTitle, info);
     e.added = true;
@@ -580,12 +626,14 @@ void UpdateWidget() {
     std::vector<TrayEntry*> list = OrderedEntries(true);
     // Two devices of one kind share an icon: give each a tiny caption so they can be told apart.
     std::vector<LabelInput> labelIn;
-    for (auto* e : list) labelIn.push_back({ e->st.kind, e->st.name });
+    for (auto* e : list) labelIn.push_back({ e->st.kind, DisplayName(*e) });
     std::vector<std::wstring> labels = ShortLabels(labelIn, 3);
     std::vector<WidgetItem> items;
     std::wstring tip;
     for (auto* e : list) {
         WidgetItem it;
+        it.key = e->st.key;
+        it.iconId = device_icons::ResolveId(e->st, e->deviceIcon);
         it.kind = e->st.kind;
         it.percent = e->st.percent >= 0 ? e->st.percent : e->lastPct;
         if (e->st.percent >= 0) it.text = T(e->st.levelText);
@@ -597,22 +645,69 @@ void UpdateWidget() {
         it.accent = AccentFor(e->st);
         items.push_back(it);
         if (!tip.empty()) tip += L"\n";
-        tip += e->st.name + L": " + StatusText(*e);
+        tip += DisplayName(*e) + L": " + StatusText(*e);
     }
     if (tip.empty()) tip = std::wstring(L"Wireless Battery: ") + T(L"No devices with battery info found");
     widget::SetItems(items, tip);
 }
 
+// 恢复已匹配设备的设置。重连保留手动修改，主动导入时重新应用本次文件包含的字段。
+size_t ApplyImportedDevices(const std::vector<device_config::Profile>* incoming = nullptr) {
+    g_retryDeviceImport = false;
+    if (g_importedDevices.empty()) return 0;
+    size_t matched = 0;
+    for (auto& [key, entry] : g_entries) {
+        if (!entry.st.connected) continue;
+        auto id = device_config::Identify(entry.st, DeviceSettingsKey(entry.st));
+        auto profile = device_config::Match(g_importedDevices, id);
+        if (profile.name.empty() && profile.icon.empty()) continue;
+        auto applied = device_config::LoadApplied(id);
+        auto requested = incoming ? device_config::Match(*incoming, id) : device_config::Profile{};
+        bool newName = !profile.name.empty() && (profile.name != applied.name || profile.name == requested.name);
+        bool newIcon = !profile.icon.empty() && (profile.icon != applied.icon || profile.icon == requested.icon);
+        if (!newName && !newIcon) { ++matched; continue; }
+        bool updateName = newName && profile.name != entry.customName;
+        bool updateIcon = newIcon && profile.icon != entry.deviceIcon;
+        bool nameSaved = !updateName || SaveDeviceSetting(kDeviceNamesKey, id.key, profile.name);
+        if (!nameSaved || (updateIcon && !SaveDeviceSetting(kDeviceIconsKey, id.key, profile.icon))) {
+            if (nameSaved && updateName && !SaveDeviceSetting(kDeviceNamesKey, id.key, entry.customName))
+                entry.customName = LoadDeviceSetting(kDeviceNamesKey, id.key);
+            g_retryDeviceImport = true;
+            continue;
+        }
+        if (updateName) entry.customName = profile.name;
+        if (updateIcon) entry.deviceIcon = profile.icon;
+        device_config::Remember(id);
+        if (newName) applied.name = profile.name;
+        if (newIcon) applied.icon = profile.icon;
+        if (!device_config::MarkApplied(applied)) g_retryDeviceImport = true;
+        ++matched;
+    }
+    return matched;
+}
+
 void OnResults(std::vector<DeviceStatus>& results) {
     std::map<std::wstring, bool> seen;
+    bool newIdentity = false;
     for (auto& s : results) {
         auto& e = g_entries[s.key];
+        const auto& settingsKey = DeviceSettingsKey(s);
+        bool newEntry = !e.uid || DeviceSettingsKey(e.st) != settingsKey;
+        if (newEntry) {
+            e.deviceIcon = LoadDeviceSetting(kDeviceIconsKey, settingsKey);
+            e.customName = LoadDeviceSetting(kDeviceNamesKey, settingsKey);
+        }
+        if (newEntry || s.profileId != e.st.profileId || s.name != e.st.name || s.kind != e.st.kind ||
+            s.vid != e.st.vid || (!e.st.connected && s.connected)) {
+            newIdentity = true;
+            if (!e.deviceIcon.empty() || !e.customName.empty())
+                device_config::Remember(device_config::Identify(s, settingsKey));
+        }
         if (!e.uid) e.uid = StableId(s.key);
         e.st = s;
         if (s.percent >= 0) e.lastPct = s.percent;
         e.lastSeen = GetTickCount64();
         seen[s.key] = true;
-        ApplyEntry(e);
     }
     for (auto it = g_entries.begin(); it != g_entries.end();) {
         auto& e = it->second;
@@ -622,7 +717,6 @@ void OnResults(std::vector<DeviceStatus>& results) {
         if (inGrace) {
             e.st.percent = -1;
             e.st.asleep = true;
-            ApplyEntry(e);
         }
         if (!seen.count(it->first) && !inGrace) {
             if (it->second.added) TrayDelete(it->second.uid);
@@ -632,6 +726,8 @@ void OnResults(std::vector<DeviceStatus>& results) {
             ++it;
         }
     }
+    if (newIdentity || g_retryDeviceImport) ApplyImportedDevices();
+    for (auto& [key, entry] : g_entries) ApplyEntry(entry);
     UpdatePlaceholder();
     UpdateWidget();
 }
@@ -751,28 +847,177 @@ void MoveEntry(const std::wstring& key, int dir) {
     UpdateWidget();
 }
 
-void ShowMenu() {
+struct MenuDevice {
+    std::wstring key;
+    device_config::Identity identity;
+    std::wstring name;
+    std::wstring originalName;
+    std::wstring iconId;
+};
+
+// 保存当前菜单选中的设备图标，恢复默认时删除该设备的覆盖项。
+void ChangeDeviceIcon(const MenuDevice& device) {
+    std::wstring icon = device.iconId;
+    if (!device_icons::Choose(g_inst, g_hwnd, device.name, icon)) return;
+    if (!SaveDeviceSetting(kDeviceIconsKey, device.identity.key, icon)) {
+        MessageBoxW(g_hwnd, T(L"Could not save the device icon."), T(L"Change device icon"), MB_ICONWARNING | MB_OK);
+        return;
+    }
+    // 图标窗口打开期间设备可能断开，保存仍有效，设备重新出现时会读取。
+    for (auto& [entryKey, e] : g_entries)
+        if (DeviceSettingsKey(e.st) == device.identity.key) e.deviceIcon = icon;
+    if (!icon.empty()) device_config::Remember(device.identity);
+    UpdateWidget();
+}
+
+// 显示原始名称并编辑当前名称，确认或恢复原名称时才返回待保存的值。
+INT_PTR CALLBACK DeviceNameDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* device = reinterpret_cast<MenuDevice*>(GetWindowLongPtrW(dlg, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        device = reinterpret_cast<MenuDevice*>(lp);
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        SetWindowTextW(dlg, T(L"Customize device name"));
+        SetDlgItemTextW(dlg, 200, TF(L"Original name: {name}", { { L"name", device->originalName } }).c_str());
+        SetDlgItemTextW(dlg, 102, T(L"Restore original name"));
+        SetDlgItemTextW(dlg, IDOK, T(L"OK"));
+        SetDlgItemTextW(dlg, IDCANCEL, T(L"Cancel"));
+        SendDlgItemMessageW(dlg, 101, EM_SETLIMITTEXT, kMaxDeviceName, 0);
+        SetDlgItemTextW(dlg, 101, device->name.c_str());
+        SendDlgItemMessageW(dlg, 101, EM_SETSEL, 0, -1);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == IDOK) {
+        HWND edit = GetDlgItem(dlg, 101);
+        wchar_t value[kMaxDeviceName + 1]{};
+        GetWindowTextW(edit, value, ARRAYSIZE(value));
+        std::wstring name = value;
+        size_t first = name.find_first_not_of(L" \t\r\n\u3000");
+        if (first == std::wstring::npos || GetWindowTextLengthW(edit) > kMaxDeviceName) {
+            MessageBeep(MB_ICONWARNING);
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            return TRUE;
+        }
+        name = name.substr(first, name.find_last_not_of(L" \t\r\n\u3000") - first + 1);
+        std::replace(name.begin(), name.end(), L'\t', L' ');
+        device->name = std::move(name);
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == 102) {
+        device->name.clear();
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+// 保存菜单所选设备的名称，并立即刷新托盘和任务栏上显示的文本。
+void ChangeDeviceName(const MenuDevice& device) {
+    auto draft = device;
+    if (DialogBoxParamW(g_inst, L"DEVICE_NAME", g_hwnd, DeviceNameDialog, reinterpret_cast<LPARAM>(&draft)) != IDOK) return;
+    if (draft.name == device.originalName) draft.name.clear();
+    if (!SaveDeviceSetting(kDeviceNamesKey, device.identity.key, draft.name)) {
+        MessageBoxW(g_hwnd, T(L"Could not save the device name."), T(L"Customize device name"), MB_ICONWARNING | MB_OK);
+        return;
+    }
+    for (auto& [key, e] : g_entries) {
+        if (DeviceSettingsKey(e.st) != device.identity.key) continue;
+        e.customName = draft.name;
+        ApplyEntry(e);
+    }
+    if (!draft.name.empty()) device_config::Remember(device.identity);
+    UpdateWidget();
+}
+
+// 导出当前用户所有已设置的设备名称和图标，离线设备一并写入备份。
+void ExportDeviceConfig() {
+    auto path = device_config::ChooseFile(g_hwnd, true);
+    if (path.empty()) return;
+    std::vector<device_config::Identity> devices;
+    for (const auto& [key, e] : g_entries)
+        devices.push_back(device_config::Identify(e.st, DeviceSettingsKey(e.st)));
+    std::vector<device_config::Profile> profiles;
+    if (!device_config::ReadSaved(kDeviceNamesKey, kDeviceIconsKey, devices, profiles)) {
+        MessageBoxW(g_hwnd, T(L"Could not read saved device settings."), T(L"Export device configuration"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (profiles.empty()) {
+        MessageBoxW(g_hwnd, T(L"No customized device settings to export."), T(L"Export device configuration"), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!device_config::WriteFile(path, profiles)) {
+        MessageBoxW(g_hwnd, T(L"Could not write the device configuration file."), T(L"Export device configuration"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    MessageBoxW(g_hwnd, T(L"Device configuration exported."), T(L"Export device configuration"), MB_OK | MB_ICONINFORMATION);
+}
+
+// 导入完整校验后的备份，先保存供重连使用，再恢复当前在线设备。
+void ImportDeviceConfig() {
+    auto path = device_config::ChooseFile(g_hwnd, false);
+    if (path.empty()) return;
+    std::vector<device_config::Profile> profiles;
+    if (!device_config::ReadFile(path, profiles) || profiles.empty()) {
+        MessageBoxW(g_hwnd, T(L"Could not read a valid device configuration file."), T(L"Import device configuration"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    auto merged = g_importedDevices;
+    device_config::Merge(merged, profiles);
+    if (!device_config::SaveImported(merged)) {
+        MessageBoxW(g_hwnd, T(L"Could not save imported device settings."), T(L"Import device configuration"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    g_importedDevices = std::move(merged);
+    size_t matched = ApplyImportedDevices(&profiles);
+    for (auto& [key, e] : g_entries) ApplyEntry(e);
+    UpdateWidget();
+    if (g_retryDeviceImport) {
+        MessageBoxW(g_hwnd, T(L"Some device settings are waiting to be saved."), T(L"Import device configuration"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    auto status = TF(L"Matched {count} connected devices. Unmatched settings have been saved.",
+                     { { L"count", std::to_wstring(matched) } });
+    MessageBoxW(g_hwnd, status.c_str(), T(L"Import device configuration"), MB_OK | MB_ICONINFORMATION);
+}
+
+void ShowMenu(const std::wstring& focusedKey = {}) {
     ApplyMenuTheme(g_lightTaskbar);
     HMENU m = CreatePopupMenu();
-    std::vector<std::wstring> keys;  // device index -> device key; menu id ID_DEVICE_FIRST + index * DEV_STRIDE + command
+    if (g_entries.count(focusedKey)) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, DeviceMenuName(g_entries.at(focusedKey)).c_str());
+        AppendMenuW(m, MF_STRING, ID_CHANGE_ICON, T(L"Change device icon..."));
+        AppendMenuW(m, MF_STRING, ID_RENAME_DEVICE, T(L"Customize device name..."));
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    // 菜单打开时仍会收到轮询结果，先记住当时的设备身份，避免槽位换人后改错图标。
+    std::vector<MenuDevice> devices;
+    size_t focusedIndex = 0;
     std::vector<TrayEntry*> all = OrderedEntries(false), shown = OrderedEntries(true);
     if (all.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"No devices with battery info found"));
     else AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"Point at a device to show, hide or move it"));
     for (TrayEntry* e : all) {
         const std::wstring& k = e->st.key;
-        UINT base = ID_DEVICE_FIRST + (UINT)keys.size() * DEV_STRIDE;
+        UINT base = ID_DEVICE_FIRST + (UINT)devices.size() * DEV_STRIDE;
         auto pos = std::find(shown.begin(), shown.end(), e);
         bool canLeft = pos != shown.end() && pos != shown.begin();
         bool canRight = pos != shown.end() && pos + 1 != shown.end();
         HMENU sub = CreatePopupMenu();
         AppendMenuW(sub, MF_STRING | (IsHidden(k) ? 0 : MF_CHECKED), base + DEV_TOGGLE,
                     g_wantWidget ? T(L"Show on the taskbar") : T(L"Show in the tray"));
+        AppendMenuW(sub, MF_STRING, base + DEV_ICON, T(L"Change device icon..."));
+        AppendMenuW(sub, MF_STRING, base + DEV_RENAME, T(L"Customize device name..."));
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub, MF_STRING | (canLeft ? 0 : MF_GRAYED), base + DEV_LEFT, g_wantWidget ? T(L"Move left") : T(L"Move up"));
         AppendMenuW(sub, MF_STRING | (canRight ? 0 : MF_GRAYED), base + DEV_RIGHT, g_wantWidget ? T(L"Move right") : T(L"Move down"));
-        std::wstring line = e->st.name + L":  " + StatusText(*e) + L"   [" + T(e->st.via) + L"]";
+        std::wstring line = DeviceMenuName(*e) + L":  " + StatusText(*e) + L"   [" + T(e->st.via) + L"]";
         AppendMenuW(m, MF_POPUP | (IsHidden(k) ? 0 : MF_CHECKED), (UINT_PTR)sub, line.c_str());
-        keys.push_back(k);
+        if (k == focusedKey) focusedIndex = devices.size();
+        devices.push_back({ k, device_config::Identify(e->st, DeviceSettingsKey(e->st)), DisplayName(*e), e->st.name, e->deviceIcon });
     }
     AppendMenuW(m, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -834,6 +1079,10 @@ void ShowMenu() {
         AppendMenuW(sub, MF_STRING, ID_LANG_ADD, T(L"Add your own language..."));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
     }
+    HMENU configuration = CreatePopupMenu();
+    AppendMenuW(configuration, MF_STRING, ID_EXPORT_DEVICES, T(L"Export device configuration..."));
+    AppendMenuW(configuration, MF_STRING, ID_IMPORT_DEVICES, T(L"Import device configuration..."));
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(configuration), T(L"Device configuration"));
     AppendMenuW(m, MF_STRING, ID_INTERVALS, T(L"Refresh intervals"));
     AppendMenuW(m, MF_STRING | (g_pauseFullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN, T(L"Pause automatic refresh in fullscreen"));
     AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
@@ -850,6 +1099,10 @@ void ShowMenu() {
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     switch (cmd) {
+        case ID_CHANGE_ICON: ChangeDeviceIcon(devices[focusedIndex]); break;
+        case ID_RENAME_DEVICE: ChangeDeviceName(devices[focusedIndex]); break;
+        case ID_EXPORT_DEVICES: ExportDeviceConfig(); break;
+        case ID_IMPORT_DEVICES: ImportDeviceConfig(); break;
         case ID_INTERVALS:
             DialogBoxW(g_inst, L"REFRESH_INTERVALS", g_hwnd, IntervalDialog);
             break;
@@ -898,12 +1151,14 @@ void ShowMenu() {
                 SetLanguage(languages[cmd - ID_LANG_FIRST].code);
             } else if (cmd >= ID_MONITOR_FIRST && cmd < ID_MONITOR_FIRST + monitors.size()) {
                 SetWidgetMonitor(monitors[cmd - ID_MONITOR_FIRST].id);
-            } else if (cmd >= ID_DEVICE_FIRST && cmd < ID_DEVICE_FIRST + keys.size() * DEV_STRIDE) {
-                std::wstring key = keys[(cmd - ID_DEVICE_FIRST) / DEV_STRIDE];
+            } else if (cmd >= ID_DEVICE_FIRST && cmd < ID_DEVICE_FIRST + devices.size() * DEV_STRIDE) {
+                const auto& device = devices[(cmd - ID_DEVICE_FIRST) / DEV_STRIDE];
                 switch ((cmd - ID_DEVICE_FIRST) % DEV_STRIDE) {
-                    case DEV_TOGGLE: ToggleHidden(key); break;
-                    case DEV_LEFT:   MoveEntry(key, -1); break;
-                    case DEV_RIGHT:  MoveEntry(key, +1); break;
+                    case DEV_TOGGLE: ToggleHidden(device.key); break;
+                    case DEV_LEFT:   MoveEntry(device.key, -1); break;
+                    case DEV_RIGHT:  MoveEntry(device.key, +1); break;
+                    case DEV_ICON:   ChangeDeviceIcon(device); break;
+                    case DEV_RENAME: ChangeDeviceName(device); break;
                 }
             }
     }
@@ -1011,9 +1266,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 case NIN_KEYSELECT: ShowMenu(); break;
             }
             return 0;
-        case WM_WIDGET_CLICK:
-            ShowMenu();
+        case WM_WIDGET_CLICK: {
+            // 设备点击传来的是同步消息，先拷贝设备键，避免弹出菜单期间列表更新使它失效。
+            std::wstring key = lp ? reinterpret_cast<const wchar_t*>(lp) : L"";
+            ShowMenu(key);
             return 0;
+        }
         case WM_ENDSESSION:  // sign-out / shutdown / installer restart manager
             if (wp) DestroyWindow(h);
             return 0;
@@ -1187,6 +1445,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     widget::SetMonitorChoice(g_widgetMonitor);
     LoadHidden();
     LoadOrder();
+    device_config::LoadImported(g_importedDevices);
     Reconcile();
     UpdatePlaceholder();  // something to click on until the first poll finishes
     SetTimer(g_hwnd, TIMER_WIDGET, intervals::layout.value.load() * 1000, nullptr);

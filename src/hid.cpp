@@ -202,6 +202,15 @@ std::wstring HidProduct(const HidColl& c) {
     return s;
 }
 
+std::wstring BluetoothProfileId(const wchar_t* instance) {
+    if (_wcsnicmp(instance, L"BTHENUM\\DEV_", 12) != 0) return {};
+    std::wstring addr(instance + 12, wcsnlen(instance + 12, 12));
+    if (addr.size() != 12 || addr == L"000000000000" ||
+        addr.find_first_not_of(L"0123456789ABCDEFabcdef") != std::wstring::npos ||
+        (instance[24] && instance[24] != L'\\')) return {};
+    return L"bluetooth:" + addr;
+}
+
 std::wstring Hex4(USHORT v) {
     wchar_t b[8];
     swprintf(b, 8, L"%04X", v);
