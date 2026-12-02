@@ -1,6 +1,7 @@
 // Runs every driver in order. Vendor drivers go first and claim the devices they handle; the
 // generic fallbacks then only look at what is left.
 #include "devices.h"
+#include "drivers/dji.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -37,7 +38,7 @@ std::vector<std::pair<USHORT, USHORT>> IgnoredDevices() {
 
 }  // namespace
 
-std::vector<DeviceStatus> PollAllDevices(bool manualRefresh) {
+std::vector<DeviceStatus> PollAllDevices(bool manualRefresh, void (*earlyResults)(const std::vector<DeviceStatus>&)) {
     PollContext ctx;
     ctx.colls = EnumHid();
     auto ignored = IgnoredDevices();
@@ -46,6 +47,8 @@ std::vector<DeviceStatus> PollAllDevices(bool manualRefresh) {
                             return std::find(ignored.begin(), ignored.end(), std::make_pair(c.vid, c.pid)) != ignored.end();
                         }),
                         ctx.colls.end());
+    dji::Poll(ctx);
+    if (earlyResults && !ctx.out.empty()) earlyResults(ctx.out);
     PollGlorious(ctx);
     PollAula(ctx);       // before Kysona, which shares the 3554 vendor id and would probe it first
     PollDareu(ctx);

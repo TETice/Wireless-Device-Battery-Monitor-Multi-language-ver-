@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "devices.h"
+#include "drivers/dji.h"
 #include "refresh_intervals.h"
 #include "i18n.h"
 #include "labels.h"
@@ -34,7 +35,7 @@ constexpr UINT PLACEHOLDER_ID = 1;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS,
+    ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_BIND_DJI,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
@@ -389,7 +390,7 @@ Accent AccentFor(const DeviceStatus& s) { return g_brandColors ? BrandOf(s) : Ac
 HICON IconFor(int pct, bool charging, bool dim, Accent accent) {
     Rgb fg = Foreground();
     BrandColor bc = AccentColor(accent, g_lightTaskbar);
-    Rgb bar = charging        ? Rgb{ 0, 170, 255 }
+    Rgb bar = charging        ? (g_lightTaskbar ? Rgb{ 0, 125, 52 } : Rgb{ 67, 220, 116 })
             : pct <= LOW_BATTERY ? Rgb{ 232, 32, 48 }
             : pct <= 30       ? Rgb{ 255, 150, 0 }
             : accent != Accent::None ? Rgb{ bc.r, bc.g, bc.b }
@@ -559,7 +560,7 @@ void UpdateWidget() {
     widget::SetItems(items, tip);
 }
 
-void OnResults(std::vector<DeviceStatus>& results) {
+void OnResults(std::vector<DeviceStatus>& results, bool complete) {
     std::map<std::wstring, bool> seen;
     for (auto& s : results) {
         auto& e = g_entries[s.key];
@@ -570,7 +571,7 @@ void OnResults(std::vector<DeviceStatus>& results) {
         seen[s.key] = true;
         ApplyEntry(e);
     }
-    for (auto it = g_entries.begin(); it != g_entries.end();) {
+    for (auto it = g_entries.begin(); complete && it != g_entries.end();) {
         auto& e = it->second;
         // Some receivers drop sleeping devices from the link; keep showing the last value for a while.
         bool inGrace = !seen.count(it->first) && e.st.graceSec > 0 && e.st.connected &&
@@ -767,6 +768,7 @@ void ShowMenu() {
         AppendMenuW(sub, MF_STRING, ID_LANG_ADD, T(L"Add your own language..."));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
     }
+    if (dji::NeedsBinding()) AppendMenuW(m, MF_STRING, ID_BIND_DJI, T(L"Enable DJI microphone battery readings"));
     AppendMenuW(m, MF_STRING, ID_INTERVALS, T(L"Refresh intervals"));
     AppendMenuW(m, MF_STRING | (g_pauseFullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN, T(L"Pause automatic refresh in fullscreen"));
     AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
@@ -783,6 +785,12 @@ void ShowMenu() {
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     switch (cmd) {
+        case ID_BIND_DJI: {
+            wchar_t exe[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, exe, MAX_PATH) && (INT_PTR)ShellExecuteW(g_hwnd, L"runas", exe, L"--bind-dji", nullptr, SW_SHOWNORMAL) <= 32)
+                MessageBoxW(g_hwnd, T(L"Driver setup did not start."), L"DJI WinUSB", MB_OK);
+            break;
+        }
         case ID_INTERVALS:
             DialogBoxW(g_inst, L"REFRESH_INTERVALS", g_hwnd, IntervalDialog);
             break;
@@ -891,6 +899,12 @@ bool ForegroundIsFullscreen() {
            client.right >= screen.right && client.bottom >= screen.bottom;
 }
 
+// Publish available readings before slower drivers finish. Only the final snapshot removes devices.
+void PostEarlyResults(const std::vector<DeviceStatus>& readings) {
+    auto* v = new std::vector<DeviceStatus>(readings);
+    if (!PostMessageW(g_hwnd, WM_RESULTS, 1, (LPARAM)v)) delete v;
+}
+
 DWORD WINAPI Worker(LPVOID) {
     // At sign-in a USB receiver may enumerate before its wireless link is ready.
     constexpr DWORD startupPollDelays[] = { 3000, 7000, 15000 };
@@ -903,7 +917,7 @@ DWORD WINAPI Worker(LPVOID) {
             if (WaitForMultipleObjects(2, events, FALSE, intervals::scan.value.load() * 1000) == WAIT_OBJECT_0) return 0;
             continue;
         }
-        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollAllDevices(manualRefresh));
+        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollAllDevices(manualRefresh, PostEarlyResults));
         if (!PostMessageW(g_hwnd, WM_RESULTS, 0, (LPARAM)v)) delete v;
         DWORD delay = intervals::scan.value.load() * 1000;
         if (startupPoll < ARRAYSIZE(startupPollDelays)) delay = startupPollDelays[startupPoll++];
@@ -924,7 +938,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_RESULTS: {
             auto* v = reinterpret_cast<std::vector<DeviceStatus>*>(lp);
-            OnResults(*v);
+            OnResults(*v, wp == 0);
             delete v;
             return 0;
         }
@@ -1034,6 +1048,14 @@ int ListToConsole(bool dump) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
+    if (cmdLine && wcscmp(cmdLine, L"--bind-dji") == 0) {
+        DWORD status = dji::BindReceiver();
+        wchar_t text[512]{};
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, status, 0, text, ARRAYSIZE(text), nullptr);
+        std::wstring message = L"DJI Wireless Mic Rx (MI_06)\n" + std::to_wstring(status) + L"  " + text;
+        MessageBoxW(nullptr, message.c_str(), L"DJI WinUSB", MB_OK);
+        return (int)status;
+    }
     if (cmdLine && wcsstr(cmdLine, L"--list")) return ListToConsole(false);
     if (cmdLine && wcsstr(cmdLine, L"--dump")) return ListToConsole(true);
     if (cmdLine && wcsstr(cmdLine, L"--report")) {  // the "Request support for a device" window on its own

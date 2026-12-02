@@ -108,3 +108,4 @@ Scan interval (seconds) = 设备扫描间隔（秒）
 ATK receiver query (minutes) = ATK 接收器查询间隔（分钟）
 Taskbar layout check (seconds) = 任务栏位置检查间隔（秒）
 Explorer layout lookup (seconds) = Explorer 布局读取间隔（秒）
+Enable DJI microphone battery readings = 启用大疆麦克风电量读取

@@ -233,6 +233,7 @@ void ApplyTipTheme() {
 
 wchar_t Glyph(DeviceKind k, bool bluetooth) {
     switch (k) {
+        case DeviceKind::Microphone: return 0xE720;  // Microphone
         case DeviceKind::Headset:  return 0xE7F6;  // Headphone
         case DeviceKind::Mouse:    return 0xE962;  // Mouse
         case DeviceKind::Keyboard: return 0xE765;  // KeyboardClassic
@@ -241,7 +242,6 @@ wchar_t Glyph(DeviceKind k, bool bluetooth) {
         default:                   return bluetooth ? 0xE702 : 0xE772;  // Bluetooth / Devices
     }
 }
-constexpr wchar_t kBolt = 0xE945;            // LightningBolt
 constexpr wchar_t kBatteryUnknown = 0xE996;  // shown when there is nothing to display
 
 // Creates a font, falling back when the preferred face is not installed (GDI would silently substitute).
@@ -267,6 +267,28 @@ struct Mask {
     int w = 0, h = 0;
     std::vector<BYTE> a;
 };
+
+// Two filled, tapered strokes meet at the bolt's central step.
+Mask ChargingBolt() {
+    Mask m;
+    m.w = Px(8);
+    m.h = Px(12);
+    m.a.assign(m.w * m.h, 0);
+    for (int y = 0; y < m.h; ++y) {
+        for (int x = 0; x < m.w; ++x) {
+            int coverage = 0;
+            for (int sample = 0; sample < 4; ++sample) {
+                double t = (y + (sample + 0.5) / 4) / m.h;
+                double left = t < 0.5 ? 0.58 - 1.16 * t : 0.46 - 0.64 * (t - 0.5);
+                double right = t < 0.5 ? 0.90 - 0.64 * t : 1.0 - 1.72 * (t - 0.5);
+                double width = std::min(x + 1.0, right * m.w) - std::max((double)x, left * m.w);
+                coverage += (int)(std::max(0.0, width) * 255 + 0.5);
+            }
+            m.a[y * m.w + x] = (BYTE)(coverage / 4);
+        }
+    }
+    return m;
+}
 
 Mask RenderMask(const std::wstring& s, HFONT font, bool darkOnLight) {
     Mask m;
@@ -386,9 +408,8 @@ struct Piece {
 std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
-    Rgb charge = g_light ? Rgb{ 0, 120, 212 } : Rgb{ 96, 205, 255 };
+    Rgb charge = g_light ? Rgb{ 0, 125, 52 } : Rgb{ 67, 220, 116 };
     HFONT icons = MakeFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT bolt = MakeFont(Px(11), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
     HFONT text = MakeFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
     HFONT caption = MakeFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
 
@@ -419,7 +440,7 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
             label.barColor = it.low ? red : accent;
         }
         out.push_back(std::move(label));
-        if (it.charging) out.push_back({ RenderMask(std::wstring(1, kBolt), bolt, g_light), charge, a, 0 });
+        if (it.charging) out.push_back({ ChargingBolt(), charge, a, 0 });
         out.back().gapAfter = i + 1 < g_items.size() ? Px(14) : 0;
         if (!it.label.empty()) {  // tiny caption in the bottom-right corner of the icon
             Piece c{ RenderMask(it.label, caption, g_light), fg, a, 0 };
@@ -430,7 +451,6 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
         }
     }
     DeleteObject(icons);
-    DeleteObject(bolt);
     DeleteObject(text);
     DeleteObject(caption);
 
