@@ -1197,6 +1197,8 @@ void ShowMenu(const std::wstring& focusedKey = {}) {
         AppendMenuW(themes, MF_POPUP, (UINT_PTR)sizes, T(L"Ring size"));
         AppendMenuW(themes, MF_STRING, ID_RING_GAP, T(L"Ring spacing..."));
     }
+    AppendMenuW(themes, MF_STRING | (g_patrioticMode ? MF_CHECKED : 0),
+                ID_PATRIOTIC_MODE, L"开启爱国模式");
     AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)themes, T(L"Taskbar theme"));
     AppendMenuW(display, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
     AppendMenuW(display, MF_SEPARATOR, 0, nullptr);
@@ -1207,8 +1209,6 @@ void ShowMenu(const std::wstring& focusedKey = {}) {
     AppendMenuW(display, MF_STRING | (g_wantWidget && g_leftSpace ? 0 : MF_GRAYED), ID_LEFT_OFFSET, T(L"Horizontal offset (pixels)"));
     UINT bgFlags = MF_STRING | (g_widgetBackground ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
     AppendMenuW(display, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
-    AppendMenuW(display, MF_STRING | (g_patrioticMode ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED),
-                ID_PATRIOTIC_MODE, L"爱国模式");
     AppendMenuW(display, MF_STRING | (g_brandColors ? MF_CHECKED : 0), ID_BRAND_COLORS,
                 T(L"Brand colors (Razer green, Logitech blue, ...)"));
     // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
