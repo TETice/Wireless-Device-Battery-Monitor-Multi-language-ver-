@@ -37,6 +37,7 @@ constexpr UINT PLACEHOLDER_ID = 1;
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
     ID_BRAND_COLORS, ID_STACKED, ID_LEFT_SPACE, ID_LEFT_OFFSET, ID_PAUSE_FULLSCREEN, ID_INTERVALS, ID_THEME_ORIGINAL, ID_THEME_OUDUO, ID_OUDUO_SCALE,
+    ID_PATRIOTIC_MODE,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
     ID_DEVICE_FIRST = 1000
@@ -61,6 +62,7 @@ bool g_useWidget = false;      // what is actually shown right now
 bool g_hideLastKnown = false;  // hide (last known) / asleep devices from taskbar and tray
 std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all", "main" or one monitor id
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
+bool g_patrioticMode = false;  // 在任务栏电量组件上叠加华为标志和水印
 bool g_leftSpace = false;
 DWORD g_leftOffset = 0;
 bool g_stacked = false;      // icon above the percentage (menu option)
@@ -663,6 +665,13 @@ void SetWidgetBackground(bool on) {
     widget::SetBackground(on);
 }
 
+// 保存爱国模式开关，并刷新各任务栏上的华为标志和水印。
+void SetPatrioticMode(bool on) {
+    g_patrioticMode = on;
+    SaveBoolSetting(L"PatrioticMode", on);
+    widget::SetPatrioticMode(on);
+}
+
 void SetHideLastKnown(bool on) {
     g_hideLastKnown = on;
     SaveHideLastKnown(on);
@@ -781,6 +790,8 @@ void ShowMenu() {
     AppendMenuW(themes, MF_STRING, ID_THEME_OUDUO, L"OUDUO");
     CheckMenuRadioItem(themes, ID_THEME_ORIGINAL, ID_THEME_OUDUO, g_batteryRing ? ID_THEME_OUDUO : ID_THEME_ORIGINAL, MF_BYCOMMAND);
     AppendMenuW(m, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)themes, L"主题");
+    AppendMenuW(m, MF_STRING | (g_patrioticMode ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED),
+                ID_PATRIOTIC_MODE, L"爱国模式");
     AppendMenuW(m, MF_STRING | (g_wantWidget && g_batteryRing ? 0 : MF_GRAYED), ID_OUDUO_SCALE, T(L"Icon size..."));
     // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
     auto monitors = widget::OtherMonitors();
@@ -854,6 +865,7 @@ void ShowMenu() {
         case ID_AUTOSTART: SetAutostart(!AutostartEnabled()); break;
         case ID_HIDE_LAST_KNOWN: SetHideLastKnown(!g_hideLastKnown); break;
         case ID_WIDGET_BACKGROUND: SetWidgetBackground(!g_widgetBackground); break;
+        case ID_PATRIOTIC_MODE: SetPatrioticMode(!g_patrioticMode); break;
         case ID_MONITOR_ALL: SetWidgetMonitor(L"all"); break;
         case ID_LANG_AUTO: SetLanguage(L""); break;
         case ID_LANG_ADD: i18n::OpenUserFolder(); break;
@@ -1168,6 +1180,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     widget::SetOuduoScale((int)g_ouduoScale);
     widget::SetBatteryRing(g_batteryRing);
     widget::SetBackground(g_widgetBackground);  // remembered by the widget across re-creation
+    g_patrioticMode = LoadBoolSetting(L"PatrioticMode", false);
+    widget::SetPatrioticMode(g_patrioticMode);
     i18n::Init();
     g_widgetMonitor = LoadWidgetMonitor();
     widget::SetMonitorChoice(g_widgetMonitor);

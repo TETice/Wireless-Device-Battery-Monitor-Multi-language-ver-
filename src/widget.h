@@ -29,6 +29,8 @@ void SetItems(const std::vector<WidgetItem>& items, const std::wstring& tooltip)
 void SetLightTheme(bool light);
 // Draws a rounded plate in the taskbar's colours behind the text (kept across Create/Destroy).
 void SetBackground(bool on);
+// 在当前电量布局上显示华为标志和水印，组件重建时保留开关状态。
+void SetPatrioticMode(bool on);
 // Icon above the percentage instead of beside it, when the taskbar is tall enough (kept across Create/Destroy).
 void SetStacked(bool on);
 // 显示设备图标、圆环和电量数字，任务栏组件重建时保留设置。

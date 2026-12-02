@@ -15,6 +15,7 @@ HWND g_wnd, g_taskbar, g_tip, g_notify, g_rebar;
 UINT g_clickMsg;
 bool g_light, g_hover;
 bool g_background;  // opaque rounded plate behind the text, for transparent / restyled taskbars
+bool g_patrioticMode;  // 在电量组件上显示华为标志和水印
 bool g_stacked;     // icon above the percentage (menu option, PR #525)
 bool g_batteryRing; // 用圆环、设备图标和数字显示电量
 int g_ouduoScale = 100;
@@ -334,6 +335,55 @@ struct Canvas {
     }
 };
 
+struct BrandBitmap {
+    int w = 0, h = 0;
+    const BYTE* pixels = nullptr;
+};
+
+// 读取内嵌的 32 位位图，保留素材边缘的透明度。
+BrandBitmap LoadBrandBitmap(const wchar_t* name) {
+    HRSRC resource = FindResourceW(g_inst, name, MAKEINTRESOURCEW(2));  // RT_BITMAP
+    HGLOBAL data = resource ? LoadResource(g_inst, resource) : nullptr;
+    auto* header = data ? static_cast<const BITMAPINFOHEADER*>(LockResource(data)) : nullptr;
+    if (!header || header->biSize != sizeof(BITMAPINFOHEADER) ||
+        header->biBitCount != 32 || header->biCompression != BI_RGB ||
+        header->biWidth <= 0 || header->biHeight <= 0) return {};
+    return { header->biWidth, header->biHeight, reinterpret_cast<const BYTE*>(header + 1) };
+}
+
+// 将爱国模式的装饰画限制在可用区域内，保持素材比例。
+SIZE FitArtwork(const BrandBitmap& bitmap, int maxW, int maxH) {
+    if (!bitmap.w || maxW <= 0 || maxH <= 0) return {};
+    int w = std::min(maxW, std::max(1, MulDiv(maxH, bitmap.w, bitmap.h)));
+    return { w, std::clamp(MulDiv(w, bitmap.h, bitmap.w), 1, maxH) };
+}
+
+// 缩放位图并叠加到透明窗口。传入颜色时，只使用字标的透明度作为水印轮廓。
+void DrawBrandBitmap(Canvas& canvas, const BrandBitmap& bitmap,
+                     int x, int y, int w, int h, int opacity, const Rgb* tint = nullptr) {
+    for (int j = 0; j < h; j++) {
+        int top = j * bitmap.h / h, bottom = ((j + 1) * bitmap.h + h - 1) / h;
+        for (int i = 0; i < w; i++) {
+            int left = i * bitmap.w / w, right = ((i + 1) * bitmap.w + w - 1) / w;
+            int alpha = 0, red = 0, green = 0, blue = 0;
+            for (int sy = top; sy < bottom; sy++) {
+                const BYTE* pixel = bitmap.pixels + ((bitmap.h - 1 - sy) * bitmap.w + left) * 4;
+                for (int sx = left; sx < right; sx++, pixel += 4) {
+                    int a = pixel[3];
+                    alpha += a;
+                    red += pixel[2] * a;
+                    green += pixel[1] * a;
+                    blue += pixel[0] * a;
+                }
+            }
+            if (!alpha) continue;
+            Rgb color = tint ? *tint : Rgb{ red / alpha, green / alpha, blue / alpha };
+            int samples = (bottom - top) * (right - left);
+            canvas.Blend(x + i, y + j, color, alpha * opacity / (255 * samples));
+        }
+    }
+}
+
 // Soft glow around a glyph, like a lit RGB device: the coverage mask padded by r pixels, box-blurred
 // twice and brightened so a thin icon outline still gives a visible glow.
 Mask Halo(const Mask& m, int r) {
@@ -431,19 +481,18 @@ Mask RingMask(int size, int percent, double bottomGap, double topGap, double hal
     return mask;
 }
 
-// 在任务栏的小尺寸下绘制实心闪电，用子像素采样保留斜边的形状。
-Mask ChargingBoltMask(int height) {
-    const POINT outline[] = { {5, 0}, {0, 5}, {3, 5}, {2, 9}, {7, 3}, {4, 3} };
-    const int width = MulDiv(height, 7, 9);
+// 将多边形轮廓按目标尺寸生成蒙版，用子像素采样保留斜边。
+template <size_t N>
+Mask PolygonMask(const POINT (&outline)[N], int outlineW, int outlineH, int width, int height) {
     Mask mask{ width, height, std::vector<BYTE>((size_t)width * height) };
     for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++) {
             int covered = 0;
             for (double dy : { 0.25, 0.75 })
                 for (double dx : { 0.25, 0.75 }) {
-                    double sx = (x + dx) * 7 / width, sy = (y + dy) * 9 / height;
+                    double sx = (x + dx) * outlineW / width, sy = (y + dy) * outlineH / height;
                     bool inside = false;
-                    for (size_t i = 0, j = ARRAYSIZE(outline) - 1; i < ARRAYSIZE(outline); j = i++) {
+                    for (size_t i = 0, j = N - 1; i < N; j = i++) {
                         const auto& a = outline[i];
                         const auto& b = outline[j];
                         if ((a.y > sy) != (b.y > sy) && sx < a.x + (b.x - a.x) * (sy - a.y) / (b.y - a.y))
@@ -454,6 +503,34 @@ Mask ChargingBoltMask(int height) {
             mask.a[y * width + x] = (BYTE)(covered * 255 / 4);
         }
     return mask;
+}
+
+// 绘制用于 OUDUO 充电状态的实心闪电。
+Mask ChargingBoltMask(int height) {
+    const POINT outline[] = { {5, 0}, {0, 5}, {3, 5}, {2, 9}, {7, 3}, {4, 3} };
+    return PolygonMask(outline, 7, 9, MulDiv(height, 7, 9), height);
+}
+
+// 按国旗制法说明排列一颗大星和四颗小星，小星各有一个尖角朝向大星中心。
+Mask PatrioticStarsMask(int width, int height) {
+    const POINT centers[] = { {30, 40}, {80, 10}, {100, 30}, {100, 60}, {80, 80} };
+    Mask stars{ width, height, std::vector<BYTE>((size_t)width * height) };
+    for (size_t i = 0; i < ARRAYSIZE(centers); i++) {
+        const auto& center = centers[i];
+        const auto& large = centers[0];
+        double direction = i == 0 ? -kPi / 2 : std::atan2(large.y - center.y, large.x - center.x);
+        double radius = i == 0 ? 30.0 : 10.0;
+        POINT outline[10];
+        for (size_t j = 0; j < ARRAYSIZE(outline); j++) {
+            double angle = direction + j * kPi / 5;
+            double distance = j % 2 ? radius * 0.382 : radius;
+            outline[j] = { std::lround(center.x + std::cos(angle) * distance),
+                           std::lround(center.y + std::sin(angle) * distance) };
+        }
+        Mask star = PolygonMask(outline, 110, 90, width, height);
+        for (size_t j = 0; j < star.a.size(); j++) stars.a[j] = std::max(stars.a[j], star.a[j]);
+    }
+    return stars;
 }
 
 // 调整字形的半像素位置，让奇偶宽度不同的图标和数字也共用圆弧的中心线。
@@ -490,7 +567,7 @@ Mask ScaleRingMask(Mask mask, int width, int height) {
 }
 
 // 设备图标放在圆心，电量读数嵌在底部缺口，充电时在顶部缺口显示闪电。
-std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& height) {
+std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int& width, int& height) {
     const Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     const Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
     const Rgb green = g_light ? Rgb{ 0, 130, 65 } : Rgb{ 67, 215, 135 };
@@ -531,14 +608,14 @@ std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& he
         double endY = center + radius * std::cos(bottomGap);
         int labelY = fitsGap ? (int)std::lround(endY - (label.h - 1) / 2.0) : (int)std::ceil(endY + halfStroke + 0.5);
         int slotW = std::max(size, label.w);
-        int slotX = g_vertical ? (barW - slotW) / 2 : offset;
+        int slotX = vertical ? (barW - slotW) / 2 : offset;
         int x = slotX + (slotW - size) / 2;
 
         double topGap = it.charging ? boltGap : 0;
         int topY = it.charging ? (int)std::lround(center - radius * std::cos(boltGap) - (chargingBolt.h - 1) / 2.0) : 0;
         int top = std::min(0, topY);
         int blockH = std::max(size, labelY + label.h) - top;
-        int y = (g_vertical ? offset : (barH - blockH) / 2) - top;
+        int y = (vertical ? offset : (barH - blockH) / 2) - top;
 
         // 充电优先显示绿色。进度为零或充电时暂缺读数，只给轨道着色。
         Piece background{ RingMask(size, 100, bottomGap, topGap, halfStroke), it.percent == 0 || (!hasPercent && it.charging) ? color : fg, a / 4, 0 };
@@ -587,14 +664,14 @@ std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& he
             c.by = std::min(out[glyph].m.h + Px(1), y + labelY - out[glyph].py - Px(1)) - c.m.h;
             out.push_back(std::move(c));
         }
-        offset += (g_vertical ? blockH : slotW) + gap;
+        offset += (vertical ? blockH : slotW) + gap;
     }
     DeleteObject(icons);
     DeleteObject(pad);
     DeleteObject(text);
     DeleteObject(caption);
-    width = g_vertical ? barW : offset - gap + padding;
-    height = g_vertical ? offset - gap + padding : barH;
+    width = vertical ? barW : offset - gap + padding;
+    height = vertical ? offset - gap + padding : barH;
     return out;
 }
 
@@ -604,11 +681,11 @@ std::vector<Piece> LayoutRings(int barW, int barH, int size, int& width, int& he
 //    used only when the taskbar is tall enough, otherwise the normal row
 //  * vertical (left / right taskbar, from PR #321): one device per row block, stacked top to bottom
 // `width` and `height` return the strip's size; in the vertical layout the width is the bar's.
-std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
+std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& height) {
     if (g_batteryRing && !g_items.empty()) {
         int preferred = MulDiv(Px(26), g_ouduoScale, 100);
-        int size = std::min(preferred, (g_vertical ? barW : barH) - Px(4));
-        if (size >= std::min(preferred, Px(20))) return LayoutRings(barW, barH, size, width, height);
+        int size = std::min(preferred, (vertical ? barW : barH) - Px(4));
+        if (size >= std::min(preferred, Px(20))) return LayoutRings(barW, barH, vertical, size, width, height);
     }
     Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
@@ -667,8 +744,8 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
         iconH = std::max(iconH, out[s.icon].m.h);
         textH = std::max(textH, out[s.label].m.h);
     }
-    bool stacked = !g_vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
-    if (g_vertical && !slots.empty()) {
+    bool stacked = !vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
+    if (vertical && !slots.empty()) {
         // One block per device, centred in the bar's width: icon, then the percentage (and bolt) under it.
         width = barW;
         int y = Px(6);
@@ -722,43 +799,109 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
 void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
     RECT bar;
     GetClientRect(taskbar, &bar);
-    int W = 0, H = 0;
-    auto pieces = Layout(bar.right - bar.left, bar.bottom - bar.top, W, H);
-    if (W <= 0 || H <= 0) return;
+    int barW = bar.right - bar.left, barH = bar.bottom - bar.top;
+    // 爱国模式按当前任务栏方向摆放图标，副屏横条不会继承主屏的竖向布局。
+    bool vertical = g_patrioticMode ? barH > barW : g_vertical;
+    int bodyW = 0, bodyH = 0;
+    auto pieces = Layout(barW, barH, vertical, bodyW, bodyH);
+    if (bodyW <= 0 || bodyH <= 0) return;
+    BrandBitmap logo, wordmark, salute;
+    if (g_patrioticMode) {
+        static const BrandBitmap flower = LoadBrandBitmap(L"HUAWEI_FLOWER");
+        static const BrandBitmap text = LoadBrandBitmap(L"HUAWEI_WORDMARK");
+        static const BrandBitmap honorGuard = LoadBrandBitmap(L"PATRIOTIC_SALUTE");
+        logo = flower;
+        wordmark = text;
+        salute = honorGuard;
+        if (vertical && g_items.empty()) {
+            Piece& unknown = pieces.front();
+            bodyW = barW;
+            bodyH = unknown.m.h + Px(12);
+            unknown.px = (bodyW - unknown.m.w) / 2;
+            unknown.py = Px(6);
+        }
+    }
+    int logoW = logo.w ? std::clamp((vertical ? barW : barH) - Px(8), 0, Px(22)) : 0;
+    int logoH = logoW ? std::max(1, MulDiv(logoW, logo.h, logo.w)) : 0;
+    int bodyX = logoW && !vertical ? logoW + Px(6) : 0;
+    int bodyY = logoH && vertical ? logoH + Px(6) : 0;
+    // 四周留出边距，在设备区域右侧或底部为礼兵单独留位。
+    SIZE saluteSize = FitArtwork(salute, (vertical ? bodyW : barW - bodyW - bodyX) - Px(12),
+                                 vertical ? Px(32) : std::min(Px(36), barH - Px(8)));
+    int W = bodyW + bodyX + (!vertical && saluteSize.cx ? saluteSize.cx + Px(6) : 0);
+    int H = bodyH + bodyY + (vertical && saluteSize.cy ? saluteSize.cy + Px(6) : 0);
+    int logoX = vertical ? (W - logoW) / 2 : Px(8);
+    int logoY = vertical ? Px(6) : (H - logoH) / 2;
     Canvas cv(W, H);
 
     // Nearly transparent background so the whole strip receives mouse input,
     // plus a rounded hover highlight like the system tray icons have.
     for (auto& p : cv.px) p = 0x01000000;
-    auto roundRect = [&](int inset, int r, Rgb c, int a) {
+    auto roundRect = [&](int inset, int r, Rgb c, int a, int endAlpha = -1) {
+        int fade = endAlpha < 0 ? 0 : endAlpha - a;
+        int span = std::max(1, (vertical ? H : W) - 1);
         for (int y = inset; y < H - inset; y++)
             for (int x = 0; x < W; x++) {
                 int dx = x < r ? r - x : (x >= W - r ? x - (W - r - 1) : 0);
                 int dy = y < inset + r ? inset + r - y : (y >= H - inset - r ? y - (H - inset - r - 1) : 0);
-                if (dx * dx + dy * dy <= r * r) cv.Blend(x, y, c, a);
+                if (dx * dx + dy * dy <= r * r) {
+                    int alpha = fade ? a + fade * (vertical ? y : x) / span : a;
+                    cv.Blend(x, y, c, alpha);
+                }
             }
     };
     // Optional plate in the taskbar's own colours: keeps the text readable when a taskbar theme
     // (e.g. Windhawk's Taskbar Styler) makes the bar transparent over the wallpaper.
     Rgb barColor = g_light ? Rgb{ 243, 243, 243 } : Rgb{ 32, 32, 32 };
     if (g_background) roundRect(Px(4), Px(6), barColor, 240);
+    // 淡红色从左上角向组件另一端过渡，让读数区域保持轻淡。
+    if (g_patrioticMode) roundRect(Px(4), Px(6), Rgb{ 215, 64, 58 }, g_light ? 36 : 49, g_light ? 12 : 18);
     if (hover) roundRect(Px(4), Px(4), g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }, g_light ? 20 : 26);
 
-    int x = Px(8);
     Rgb track = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
+    if (logoW) {
+        // 五星与华为图标共用左侧空间，先画放大的底纹，图标随后盖住部分星形。
+        int starsX = std::max(Px(2), logoX - Px(6)), starsY = Px(2);
+        int starsRight = vertical ? W - Px(2) : bodyX + Px(6);
+        int starsBottom = vertical ? bodyY + Px(5) : H - Px(2);
+        int starsH = std::min({ Px(30), starsBottom - starsY, MulDiv(starsRight - starsX, 90, 110) });
+        Rgb gold = g_light ? Rgb{ 217, 153, 45 } : Rgb{ 250, 194, 86 };
+        if (starsH > 0) {
+            int starsW = MulDiv(starsH, 110, 90);
+            cv.Draw(PatrioticStarsMask(starsW, starsH), starsX, starsY, gold, g_light ? 132 : 152);
+        }
+    }
+    if (wordmark.w) {
+        // 字标在电量区域内等比居中，先画水印，再叠加设备图标及读数。
+        int markW = std::min(bodyW - Px(12), MulDiv(std::min(Px(24), bodyH - Px(8)), wordmark.w, wordmark.h));
+        if (markW > 0) {
+            int markH = std::max(1, MulDiv(markW, wordmark.h, wordmark.w));
+            DrawBrandBitmap(cv, wordmark, bodyX + (bodyW - markW) / 2, bodyY + (bodyH - markH) / 2,
+                            markW, markH, 31, &track);
+        }
+    }
+    if (logoW) {
+        DrawBrandBitmap(cv, logo, logoX, logoY, logoW, logoH, 255);
+    }
+    if (saluteSize.cx) {
+        DrawBrandBitmap(cv, salute, W - saluteSize.cx - Px(6), H - saluteSize.cy - Px(4),
+                        saluteSize.cx, saluteSize.cy, 240);
+    }
+
+    int x = Px(8);
     std::vector<int> xs(pieces.size()), ys(pieces.size());
     for (size_t i = 0; i < pieces.size(); i++) {
         const Piece& p = pieces[i];
         if (p.anchor < 0) {
             bool fixed = p.px != INT_MIN;  // stacked / vertical layout: Layout() placed it
-            xs[i] = fixed ? p.px : x;
-            ys[i] = fixed ? p.py : (H - p.m.h) / 2;
+            xs[i] = bodyX + (fixed ? p.px : x);
+            ys[i] = bodyY + (fixed ? p.py : (bodyH - p.m.h) / 2);
             if (p.haloR) cv.Draw(p.halo, xs[i] - p.haloR, ys[i] - p.haloR, p.color, p.haloAlpha * p.alpha / 255);
             if (p.barPct >= 0) {
                 // The bar spans the text's width, like Synapse's battery bar; in the row layout text and bar
                 // are centred together.
                 int bh = std::max(2, Px(2)), gap = Px(3);
-                if (!fixed) ys[i] = (H - (p.m.h + gap + bh)) / 2;
+                if (!fixed) ys[i] = bodyY + (bodyH - (p.m.h + gap + bh)) / 2;
                 int by = ys[i] + p.m.h + gap;
                 int fill = std::max(p.barPct > 0 ? 1 : 0, (p.barPct * p.m.w + 50) / 100);
                 for (int yy = by; yy < by + bh; yy++)
@@ -1125,6 +1268,13 @@ void SetLightTheme(bool light) {
 void SetBackground(bool on) {
     g_background = on;
     PaintAll();
+}
+
+// 切换华为标志和水印，重绘各显示器上的组件并按新尺寸重新定位。
+void SetPatrioticMode(bool on) {
+    g_patrioticMode = on;
+    PaintAll();
+    if (g_wnd) Reposition();
 }
 
 void SetLeftPosition(bool on, int offset) {
