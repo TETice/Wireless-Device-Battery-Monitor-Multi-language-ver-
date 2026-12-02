@@ -26,6 +26,7 @@ const DEVPROPKEY kClassOfDevice = { { 0x2BD67D8B, 0x8BEB, 0x48D5, { 0x87, 0xE0, 
 
 DeviceKind KindFromClassOfDevice(UINT32 cod) {
     UINT32 major = (cod >> 8) & 0x1F, minor = (cod >> 2) & 0x3F;
+    if (major == 0x04 && minor == 0x05) return DeviceKind::Speaker;  // Audio/Video: Loudspeaker
     if (major == 0x04) return DeviceKind::Headset;
     if (major == 0x05) {
         if ((minor & 0x0F) == 0x01 || (minor & 0x0F) == 0x02) return DeviceKind::Gamepad;
@@ -57,6 +58,7 @@ std::wstring FirstStringProp(HDEVINFO di, SP_DEVINFO_DATA* dd, const DEVPROPKEY&
 // so KindFromClassOfDevice has nothing to work with and a LE keyboard or mouse ends up as "Other".
 // Windows still files the device under a category for Settings > Bluetooth & devices; use it.
 DeviceKind KindFromCategory(const std::wstring& c) {
+    if (c == L"Audio.Speaker" || c == L"Audio.Speakers") return DeviceKind::Speaker;
     if (c == L"Input.Keyboard") return DeviceKind::Keyboard;
     if (c == L"Input.Mouse") return DeviceKind::Mouse;
     if (c == L"Input.Gaming") return DeviceKind::Gamepad;

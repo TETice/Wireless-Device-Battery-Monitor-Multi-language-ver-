@@ -21,6 +21,7 @@ bool g_patrioticMode;  // 在电量组件上显示华为标志和水印
 bool g_stacked;     // icon above the percentage (menu option, PR #525)
 bool g_batteryRing; // 用圆环、设备图标和数字显示电量
 int g_ouduoScale = 100;
+int g_ringGap = -1;  // 负值沿用本地圆环默认间距
 bool g_vertical;    // the primary taskbar is docked left or right: one block per device, stacked (PR #321)
 std::vector<WidgetItem> g_items;
 std::vector<RECT> g_hitAreas;
@@ -241,6 +242,8 @@ void ApplyTipTheme() {
 
 wchar_t Glyph(DeviceKind k, bool bluetooth) {
     switch (k) {
+        case DeviceKind::Speaker: return 0xE7F5;  // Speakers
+        case DeviceKind::Microphone: return 0xE720;  // Microphone
         case DeviceKind::Headset:  return 0xE7F6;  // Headphone
         case DeviceKind::Mouse:    return 0xE962;  // Mouse
         case DeviceKind::Keyboard: return 0xE765;  // KeyboardClassic
@@ -249,7 +252,6 @@ wchar_t Glyph(DeviceKind k, bool bluetooth) {
         default:                   return bluetooth ? 0xE702 : 0xE772;  // Bluetooth / Devices
     }
 }
-constexpr wchar_t kBolt = 0xE945;            // LightningBolt
 constexpr wchar_t kBatteryUnknown = 0xE996;  // shown when there is nothing to display
 
 // Creates a font, falling back when the preferred face is not installed (GDI would silently substitute).
@@ -272,6 +274,28 @@ HFONT MakeFont(int px, int weight, const wchar_t* face, const wchar_t* fallback,
 
 // Grayscale coverage mask of a string, cropped to its ink bounds.
 using device_icons::Mask;
+
+// Two filled, tapered strokes meet at the bolt's central step.
+Mask ChargingBolt() {
+    Mask m;
+    m.w = Px(8);
+    m.h = Px(12);
+    m.a.assign(m.w * m.h, 0);
+    for (int y = 0; y < m.h; ++y) {
+        for (int x = 0; x < m.w; ++x) {
+            int coverage = 0;
+            for (int sample = 0; sample < 4; ++sample) {
+                double t = (y + (sample + 0.5) / 4) / m.h;
+                double left = t < 0.5 ? 0.58 - 1.16 * t : 0.46 - 0.64 * (t - 0.5);
+                double right = t < 0.5 ? 0.90 - 0.64 * t : 1.0 - 1.72 * (t - 0.5);
+                double width = std::min(x + 1.0, right * m.w) - std::max((double)x, left * m.w);
+                coverage += (int)(std::max(0.0, width) * 255 + 0.5);
+            }
+            m.a[y * m.w + x] = (BYTE)(coverage / 4);
+        }
+    }
+    return m;
+}
 
 Mask RenderMask(const std::wstring& s, HFONT font, bool darkOnLight) {
     Mask m;
@@ -573,7 +597,7 @@ std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int&
     const Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     const Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
     const Rgb green = g_light ? Rgb{ 0, 130, 65 } : Rgb{ 67, 215, 135 };
-    const int padding = Px(8), gap = MulDiv(size, 6, 26);
+    const int padding = Px(8), gap = g_ringGap >= 0 ? Px(g_ringGap) : MulDiv(size, 6, 26);
     const double center = (size - 1) / 2.0, halfStroke = size / 20.0, radius = center - halfStroke;
     const double labelInset = halfStroke + Px(1) / 2.0;
     int labelWidth = (int)std::floor(2 * (radius * std::sin(kMaxBottomGap) - labelInset)) + 1;
@@ -695,10 +719,10 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
     }
     Rgb fg = g_light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
-    Rgb charge = g_light ? Rgb{ 0, 120, 212 } : Rgb{ 96, 205, 255 };
+    Rgb charge = g_light ? Rgb{ 0, 125, 52 } : Rgb{ 67, 220, 116 };
     HFONT icons = MakeFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT bolt = MakeFont(Px(11), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT text = MakeFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
+    bool compact = g_stacked && !vertical;
+    HFONT text = MakeFont(Px(compact ? 12 : 13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(compact ? 11 : 12));
     HFONT caption = MakeFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
 
     std::vector<Piece> out;
@@ -730,7 +754,7 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
             label.barColor = it.low ? red : accent;
         }
         out.push_back(std::move(label));
-        if (it.charging) out.push_back({ RenderMask(std::wstring(1, kBolt), bolt, g_light), charge, a, 0 });
+        if (it.charging) out.push_back({ ChargingBolt(), charge, a, 0 });
         out.back().gapAfter = i + 1 < g_items.size() ? Px(14) : 0;
         if (!it.label.empty()) {  // tiny caption in the bottom-right corner of the icon
             Piece c{ RenderMask(it.label, caption, g_light), fg, a, 0 };
@@ -742,18 +766,18 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
         for (size_t j = glyph; j < out.size(); j++) out[j].device = static_cast<int>(i);
     }
     DeleteObject(icons);
-    DeleteObject(bolt);
     DeleteObject(text);
     DeleteObject(caption);
 
     height = barH;
-    const int rowGap = Px(2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
+    const int rowGap = Px(compact ? 3 : 2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
     int iconH = 0, textH = 0;
     for (const Slot& s : slots) {
         iconH = std::max(iconH, out[s.icon].m.h);
         textH = std::max(textH, out[s.label].m.h);
     }
-    bool stacked = !vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
+    int underLabel = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return out[s.label].barPct >= 0; }) ? barRoom : 0;
+    bool stacked = !vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + underLabel + Px(6);
     if (vertical && !slots.empty()) {
         // One block per device, centred in the bar's width: icon, then the percentage (and bolt) under it.
         width = barW;
@@ -778,14 +802,14 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
     }
     if (stacked) {
         // Icon on top (bolt to its right), percentage centred under it; the pair centred in the bar's height.
-        int top = (barH - (iconH + rowGap + textH + barRoom)) / 2;
+        int top = (barH - (iconH + rowGap + textH + underLabel)) / 2;
         int x = Px(8);
         for (const Slot& s : slots) {
             Piece& ic = out[s.icon];
             Piece& lb = out[s.label];
             int boltW = s.bolt >= 0 ? Px(2) + out[s.bolt].m.w : 0;
-            int slotW = std::max(ic.m.w + boltW, lb.m.w);
-            ic.px = x + (slotW - ic.m.w - boltW) / 2;
+            int slotW = std::max(ic.m.w + 2 * boltW, lb.m.w);
+            ic.px = x + (slotW - ic.m.w) / 2;
             ic.py = top + (iconH - ic.m.h) / 2;
             if (s.bolt >= 0) {
                 out[s.bolt].px = ic.px + ic.m.w + Px(2);
@@ -1313,6 +1337,14 @@ void SetPatrioticMode(bool on) {
 void SetLeftPosition(bool on, int offset) {
     g_fixedLeft = on;
     g_leftOffset = offset;
+    if (g_wnd) Reposition();
+}
+
+// 设置设备圆环之间的间距，并更新各显示器上组件的位置。
+void SetRingGap(int gap) {
+    g_ringGap = gap;
+    if (!g_batteryRing) return;
+    PaintAll();
     if (g_wnd) Reposition();
 }
 

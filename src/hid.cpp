@@ -243,8 +243,10 @@ DeviceKind GuessKind(const std::wstring& name) {
     if (has(L"keyboard") || has(L"keys")) return DeviceKind::Keyboard;
     if (has(L"controller") || has(L"gamepad") || has(L"xbox") || has(L"dualsense") || has(L"dualshock") || has(L"joy-con"))
         return DeviceKind::Gamepad;
+    if (has(L"speaker") || has(L"soundbar") || has(L"音箱") || has(L"音响") || has(L"音響") || has(L"揚聲器") || has(L"扬声器"))
+        return DeviceKind::Speaker;
     if (has(L"head") || has(L"buds") || has(L"pods") || has(L"ear") || has(L"wh-") || has(L"wf-") || has(L"audio") ||
-        has(L"speaker") || has(L"arctis") || has(L"cloud") || has(L"void") || has(L"virtuoso"))
+        has(L"arctis") || has(L"cloud") || has(L"void") || has(L"virtuoso"))
         return DeviceKind::Headset;
     return DeviceKind::Other;
 }

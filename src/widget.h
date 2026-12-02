@@ -39,6 +39,8 @@ void SetStacked(bool on);
 void SetBatteryRing(bool on);
 // 按百分比调整 OUDUO 的设备图标和电量显示，并重新摆放任务栏组件。
 void SetOuduoScale(int percent);
+// 调整圆环之间的间距，负值时沿用任务栏的默认间距。
+void SetRingGap(int gap);
 void SetLeftPosition(bool on, int offset);
 // Which taskbars show the strip: L"all" (default), L"main", or the id of one other monitor from
 // OtherMonitors() (then only that monitor shows it). Kept across Create/Destroy.

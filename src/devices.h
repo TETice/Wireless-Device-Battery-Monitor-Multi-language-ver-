@@ -2,7 +2,7 @@
 #include <string>
 #include <vector>
 
-enum class DeviceKind { Other, Mouse, Headset, Keyboard, Gamepad, Phone };
+enum class DeviceKind { Other, Mouse, Headset, Keyboard, Gamepad, Phone, Microphone, Speaker };
 
 // One battery-powered device, as seen during a single poll.
 struct DeviceStatus {
@@ -25,7 +25,8 @@ struct DeviceStatus {
 
 // Queries every supported device. Blocking (can take a second or two); call from a worker thread.
 #ifdef _WIN32
-std::vector<DeviceStatus> PollAllDevices(bool manualRefresh = false);
+std::vector<DeviceStatus> PollAllDevices(bool manualRefresh = false,
+    void (*earlyResults)(const std::vector<DeviceStatus>&) = nullptr);
 #else
 std::vector<DeviceStatus> PollAllDevices();
 #endif
