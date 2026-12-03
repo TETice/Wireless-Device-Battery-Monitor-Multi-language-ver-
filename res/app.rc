@@ -9,6 +9,9 @@
 // The built-in UI languages: lang\*.txt joined by the build (see src/i18n.cpp).
 LANGS RCDATA "languages.txt"
 
+// 厂商官方设备字形和说明书线稿，素材来源见 docs/device-icon-sources.md。
+DEVICE_ICON_ATLAS BITMAP "device-icons.bmp"
+
 // 华为官网页眉标识的花瓣和字标，保留原始透明边缘。
 HUAWEI_FLOWER BITMAP "huawei-flower.bmp"
 HUAWEI_WORDMARK BITMAP "huawei-wordmark.bmp"

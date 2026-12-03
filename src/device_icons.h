@@ -17,7 +17,7 @@ struct Mask {
     std::vector<BYTE> a;
 };
 
-// 按比例栅格化内置图标的覆盖率。空编号或已移除的编号继续使用系统图标。
+// 等比缩放官方字形，缺少素材时使用同类 Windows 字形。
 Mask Render(const std::wstring& id, int maxW, int maxH);
 
 // 选择当前设备的图标。确认时更新 id，恢复默认时清空，取消时原样返回。

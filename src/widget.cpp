@@ -659,7 +659,9 @@ std::vector<Piece> LayoutRings(int barW, int barH, bool vertical, int size, int&
         bool gamepad = it.kind == DeviceKind::Gamepad;
         std::wstring symbol = gamepad ? L"\U0001F3AE" : std::wstring(1, Glyph(it.kind, it.bluetooth));
         Mask device = device_icons::Render(it.iconId, padSize, padSize);
-        if (!device.w) device = RenderMask(symbol, gamepad ? pad : icons, g_light);
+        // 已匹配到图标的设备按任务栏主题绘制单色字形。
+        if (device.w) iconColor = fg;
+        else device = RenderMask(symbol, gamepad ? pad : icons, g_light);
         int contentTop = (it.charging ? topY + chargingBolt.h : (int)std::ceil(2 * halfStroke)) + Px(1);
         // 以圆心为基准，取上下可用空间中的较小值，保证图标缩放后仍居中。
         int deviceRoom = std::max(1, std::min(size - 2 * contentTop, 2 * (labelY - Px(1)) - size));
@@ -739,9 +741,10 @@ std::vector<Piece> Layout(int barW, int barH, bool vertical, int& width, int& he
         BrandColor bc = AccentColor(it.accent, g_light);
         Rgb accent{ bc.r, bc.g, bc.b };
         Mask device = device_icons::Render(it.iconId, Px(16), Px(16));
+        bool accentGlyph = !device.w && branded;
         if (!device.w) device = RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light);
-        Piece icon{ std::move(device), branded ? accent : fg, a, Px(5) };
-        if (branded && !it.dim) {
+        Piece icon{ std::move(device), accentGlyph ? accent : fg, a, Px(5) };
+        if (accentGlyph && !it.dim) {
             icon.haloR = Px(3);
             icon.halo = Halo(icon.m, icon.haloR);
             icon.haloAlpha = g_light ? 60 : 140;
